@@ -48,7 +48,7 @@ pub(crate) enum WorkerMsg {
     },
     Finish {
         chapter_id: i32,
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<Result<()>>,
     },
     Stopped {
         source_id: i64,
@@ -166,8 +166,9 @@ async fn request_finish(env: &WorkerEnv, chapter_id: i32) {
             reply: tx,
         })
         .is_ok()
+        && let Ok(Err(error)) = rx.await
     {
-        let _ = rx.await;
+        eprintln!("Saving finished download {chapter_id}: {error}");
     }
 }
 

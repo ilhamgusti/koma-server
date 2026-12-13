@@ -835,19 +835,20 @@ pub(crate) fn with_host_refresh<T>(
     result
 }
 
-pub fn settings_update_all(config: &ServerConfig, values: &BTreeMap<String, Value>) {
-    for (name, value) in values {
-        if value.is_null() {
-            continue;
-        }
-        if config.get(name).is_none() {
-            continue;
-        }
-        if settings_validate(name, Some(value)).is_some() {
-            continue;
-        }
-        let _ = config.set(name, value);
-    }
+pub fn settings_update_all(
+    config: &ServerConfig,
+    values: &BTreeMap<String, Value>,
+) -> std::result::Result<(), crate::config::Error> {
+    config.set_many(
+        values
+            .iter()
+            .filter(|(name, value)| {
+                !value.is_null()
+                    && config.get(name).is_some()
+                    && settings_validate(name, Some(value)).is_none()
+            })
+            .map(|(name, value)| (name.as_str(), value)),
+    )
 }
 
 #[must_use]
@@ -870,7 +871,7 @@ pub async fn apply_moved_settings_to_user(
     }
     crate::db::in_scope(conn, async |conn| {
         for (setting, value) in entries {
-            let _ = set(conn, user_id, setting, value).await;
+            set(conn, user_id, setting, value).await?;
         }
         Ok(())
     })

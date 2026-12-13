@@ -1,3 +1,4 @@
+pub(crate) mod automatic;
 pub mod export;
 pub mod flags;
 pub mod handlers;

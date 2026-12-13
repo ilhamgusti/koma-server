@@ -3813,6 +3813,7 @@ dependencies = [
  "hocon-parser",
  "indexmap",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

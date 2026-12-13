@@ -48,7 +48,7 @@ impl From<Error> for io::Error {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SharedPrefs {
     path: PathBuf,
     values: BTreeMap<String, String>,

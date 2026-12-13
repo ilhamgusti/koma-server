@@ -101,19 +101,21 @@ async fn checkpoint(conn: &RawConnection) -> turso::Result<()> {
 }
 
 pub async fn maintain(conn: &Connection) {
-    let result = conn
-        .write_raw("ANALYZE; PRAGMA wal_checkpoint(TRUNCATE)", |conn| {
-            Box::pin(async move {
-                if let Err(error) = conn.execute("ANALYZE", ()).await {
-                    eprintln!("database analysis: {error}");
-                }
-                checkpoint(conn).await
-            })
-        })
-        .await;
-    if let Err(error) = result {
+    if let Err(error) = maintain_checked(conn).await {
         eprintln!("database checkpoint: {error}");
     }
+}
+
+pub(crate) async fn maintain_checked(conn: &Connection) -> turso::Result<()> {
+    conn.write_raw("ANALYZE; PRAGMA wal_checkpoint(TRUNCATE)", |conn| {
+        Box::pin(async move {
+            if let Err(error) = conn.execute("ANALYZE", ()).await {
+                eprintln!("database analysis: {error}");
+            }
+            checkpoint(conn).await
+        })
+    })
+    .await
 }
 
 #[cfg(test)]

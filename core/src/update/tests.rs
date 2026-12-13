@@ -454,7 +454,7 @@ async fn updater_runs_category_update_and_invokes_download_callback() {
 
     let downloaded = Arc::new(Mutex::new(Vec::<(i32, Vec<i32>)>::new()));
     let downloaded_clone = Arc::clone(&downloaded);
-    let callback: DownloadAfterUpdateCallback = Arc::new(move |mid, chapter_ids| {
+    let callback: DownloadAfterUpdateCallback = Arc::new(move |mid, chapter_ids, _previous| {
         downloaded_clone.lock().unwrap().push((mid, chapter_ids));
     });
 
@@ -958,4 +958,21 @@ async fn opt5_arc_manga_sharing_and_bulk_update_query_plan() {
         plan_lines.push(row.get::<String>(3).unwrap());
     }
     assert_ne!(plan_lines, Vec::<String>::new());
+}
+
+#[test]
+fn update_times_survive_restart() {
+    use super::model::UpdateTimes;
+    let dir = tempfile::tempdir().unwrap();
+    let first = UpdateTimes::open(dir.path()).unwrap();
+    first.set_last_update(111);
+    first.set_last_automated_update(222);
+    let second = UpdateTimes::open(dir.path()).unwrap();
+    assert_eq!(second.last_update(), 111);
+    assert_eq!(second.last_automated_update(), 222);
+    assert!(
+        compute_schedule_timing(12.0, second.last_automated_update(), 43_200_222)
+            .unwrap()
+            .trigger_immediately
+    );
 }

@@ -55,7 +55,18 @@ impl SettingsMutationRoot {
         } = input;
         let values = partial_settings_to_map(&settings);
         drop(settings);
-        Box::pin(set_settings_impl(ctx, client_mutation_id, values)).await
+        let mut validation_errors = settings::settings_validate_values(&values, Some(true));
+        validation_errors.extend(settings::validate_values(&values, Some(true)));
+        if !validation_errors.is_empty() {
+            return Err(Error::new(format!(
+                "Validation errors: {}",
+                validation_errors.join("; ")
+            )));
+        }
+        Ok(SetSettingsPayload {
+            client_mutation_id,
+            settings: Box::pin(change_settings(ctx, Some(&values))).await?,
+        })
     }
 
     #[graphql(guard = "RequireAuth", directive = RequireAuth::apply())]
@@ -64,76 +75,45 @@ impl SettingsMutationRoot {
         ctx: &Context<'_>,
         input: ResetSettingsInput,
     ) -> Result<ResetSettingsPayload> {
-        Box::pin(reset_settings_impl(ctx, input.client_mutation_id)).await
+        Ok(ResetSettingsPayload {
+            client_mutation_id: input.client_mutation_id,
+            settings: Box::pin(change_settings(ctx, None)).await?,
+        })
     }
 }
 
-async fn set_settings_impl(
+async fn change_settings(
     ctx: &Context<'_>,
-    client_mutation_id: Option<String>,
-    values: BTreeMap<String, Value>,
-) -> Result<SetSettingsPayload> {
+    values: Option<&BTreeMap<String, Value>>,
+) -> Result<Box<SettingsType>> {
     let user_id = require_user_id(ctx)?;
     let user = gql_user(ctx)?;
     let conn = db_connection(ctx).await?;
-    settings::apply_moved_settings_to_user(&conn, i64::from(user_id), &values)
-        .await
-        .map_err(|err| Error::new(err.to_string()))?;
-    if user
+    let config = if user
         .require_permissions(&[UserPermission::ManageSettings])
-        .is_err()
+        .is_ok()
     {
-        let masked = load_settings(&conn, None, user_id).await;
-        return Ok(SetSettingsPayload {
-            client_mutation_id,
-            settings: Box::new(masked),
-        });
-    }
-    let validation_errors = settings::settings_validate_values(&values, Some(true));
-    if !validation_errors.is_empty() {
-        return Err(Error::new(format!(
-            "Validation errors: {}",
-            validation_errors.join("; ")
-        )));
-    }
-    let config = ctx.data::<Arc<ServerConfig>>()?;
+        Some(ctx.data::<Arc<ServerConfig>>()?.as_ref())
+    } else {
+        None
+    };
     let sources = ctx.data_opt::<Arc<SourceRegistry>>().map(Arc::as_ref);
-    settings::with_host_refresh(config, sources, || {
-        settings::settings_update_all(config, &values);
-    });
-    let updated = load_settings(&conn, Some(config.as_ref()), user_id).await;
-    Ok(SetSettingsPayload {
-        client_mutation_id,
-        settings: Box::new(updated),
+    crate::db::in_scope(&conn, async |conn| {
+        if let Some(values) = values {
+            settings::apply_moved_settings_to_user(conn, i64::from(user_id), values).await?;
+        } else {
+            settings::reset_moved_user_settings(conn, i64::from(user_id)).await?;
+        }
+        if let Some(config) = config {
+            settings::with_host_refresh(config, sources, || match values {
+                Some(values) => settings::settings_update_all(config, values),
+                None => config.reset(),
+            })
+            .map_err(|err| crate::user::Error::InvalidValue(err.to_string()))?;
+        }
+        Ok::<_, crate::user::Error>(())
     })
-}
-
-async fn reset_settings_impl(
-    ctx: &Context<'_>,
-    client_mutation_id: Option<String>,
-) -> Result<ResetSettingsPayload> {
-    let user_id = require_user_id(ctx)?;
-    let user = gql_user(ctx)?;
-    let conn = db_connection(ctx).await?;
-    settings::reset_moved_user_settings(&conn, i64::from(user_id))
-        .await
-        .map_err(|err| Error::new(err.to_string()))?;
-    if user
-        .require_permissions(&[UserPermission::ManageSettings])
-        .is_err()
-    {
-        let masked = load_settings(&conn, None, user_id).await;
-        return Ok(ResetSettingsPayload {
-            client_mutation_id,
-            settings: Box::new(masked),
-        });
-    }
-    let config = ctx.data::<Arc<ServerConfig>>()?;
-    let sources = ctx.data_opt::<Arc<SourceRegistry>>().map(Arc::as_ref);
-    settings::with_host_refresh(config, sources, || config.reset()).map_err(Error::new)?;
-    let reset = load_settings(&conn, Some(config.as_ref()), user_id).await;
-    Ok(ResetSettingsPayload {
-        client_mutation_id,
-        settings: Box::new(reset),
-    })
+    .await
+    .map_err(|err| Error::new(err.to_string()))?;
+    Ok(Box::new(load_settings(&conn, config, user_id).await))
 }

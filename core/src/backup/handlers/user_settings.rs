@@ -467,3 +467,63 @@ fn collect_sync_fields(
         Value::Bool,
     );
 }
+
+pub(crate) async fn backup(conn: &Connection, user_id: i32) -> Result<BackupUserSettings> {
+    use super::settings::{conversions_from_json, setting_code};
+    let raw = user_settings_store::load_all_raw(conn, i64::from(user_id)).await?;
+    let value = |key: &str| -> Result<Value> {
+        let Some(setting) = user_settings_store::get(key) else {
+            return Err(crate::backup::Error::Invalid(key.to_owned()));
+        };
+        Ok(user_settings_store::value_from_raw(&raw, setting)?)
+    };
+    Ok(BackupUserSettings {
+        exclude_unread_chapters: value("excludeUnreadChapters")?.as_bool(),
+        exclude_not_started: value("excludeNotStarted")?.as_bool(),
+        exclude_completed: value("excludeCompleted")?.as_bool(),
+        update_mangas: value("updateMangas")?.as_bool(),
+        auto_download_new_chapters: value("autoDownloadNewChapters")?.as_bool(),
+        exclude_entry_with_unread_chapters: value("excludeEntryWithUnreadChapters")?.as_bool(),
+        auto_download_new_chapters_limit: value("autoDownloadNewChaptersLimit")?
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok()),
+        auto_download_ignore_re_uploads: value("autoDownloadIgnoreReUploads")?.as_bool(),
+        opds_items_per_page: value("opdsItemsPerPage")?
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok()),
+        opds_show_only_unread_chapters: value("opdsShowOnlyUnreadChapters")?.as_bool(),
+        opds_show_only_downloaded_chapters: value("opdsShowOnlyDownloadedChapters")?.as_bool(),
+        opds_chapter_sort_order: setting_code(
+            value("opdsChapterSortOrder")?.as_str(),
+            sort_order_str,
+        ),
+        opds_mark_as_read_on_download: value("opdsMarkAsReadOnDownload")?.as_bool(),
+        opds_enable_page_read_progress: value("opdsEnablePageReadProgress")?.as_bool(),
+        opds_use_binary_file_sizes: value("opdsUseBinaryFileSizes")?.as_bool(),
+        opds_cbz_mimetype: setting_code(value("opdsCbzMimetype")?.as_str(), cbz_media_type_str),
+        opds_skip_chapter_metadata_feed: value("opdsSkipChapterMetadataFeed")?.as_bool(),
+        koreader_sync_checksum_method: setting_code(
+            value("koreaderSyncChecksumMethod")?.as_str(),
+            checksum_method_str,
+        ),
+        koreader_sync_strategy_forward: setting_code(
+            value("koreaderSyncStrategyForward")?.as_str(),
+            conflict_strategy_str,
+        ),
+        koreader_sync_strategy_backward: setting_code(
+            value("koreaderSyncStrategyBackward")?.as_str(),
+            conflict_strategy_str,
+        ),
+        koreader_sync_percentage_tolerance: value("koreaderSyncPercentageTolerance")?.as_f64(),
+        serve_conversions: conversions_from_json(&value("serveConversions")?),
+        sync_yomi_enabled: value("syncYomiEnabled")?.as_bool(),
+        sync_interval: value("syncInterval")?.as_str().map(str::to_owned),
+        sync_yomi_host: value("syncYomiHost")?.as_str().map(str::to_owned),
+        sync_yomi_api_key: value("syncYomiApiKey")?.as_str().map(str::to_owned),
+        sync_data_manga: value("syncDataManga")?.as_bool(),
+        sync_data_chapters: value("syncDataChapters")?.as_bool(),
+        sync_data_tracking: value("syncDataTracking")?.as_bool(),
+        sync_data_history: value("syncDataHistory")?.as_bool(),
+        sync_data_categories: value("syncDataCategories")?.as_bool(),
+    })
+}

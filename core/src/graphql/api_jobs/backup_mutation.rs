@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_graphql::{Context, Error, InputObject, Object, Result, SimpleObject};
 use uuid::Uuid;
 
-use crate::backup::{Backup, BackupFlags, BackupImporter, SyncRestoreMode, create_backup_bytes};
+use crate::backup::{Backup, BackupFlags, BackupImporter, SyncRestoreMode, export::export_bytes};
 use crate::config::ServerConfig;
 use crate::graphql::auth::UserPermission;
 use crate::graphql::context::{db_connection, gql_user, require_user_id};
@@ -159,9 +159,14 @@ impl BackupMutation {
             effective_flags.include_server_settings = false;
         }
 
-        let bytes = create_backup_bytes(&conn, user_id, effective_flags)
-            .await
-            .map_err(|err| Error::new(err.to_string()))?;
+        let bytes = export_bytes(
+            &conn,
+            user_id,
+            effective_flags,
+            ctx.data_opt::<Arc<ServerConfig>>().map(Arc::as_ref),
+        )
+        .await
+        .map_err(|err| Error::new(err.to_string()))?;
         let filename = Backup::filename("");
         let token = storage
             .save_file(&filename, &bytes)

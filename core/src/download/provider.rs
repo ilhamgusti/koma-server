@@ -486,6 +486,15 @@ where
         return Err(Error::StopDownload);
     }
 
+    if let Some(rules) = page_ctx
+        .sources
+        .config()
+        .and_then(|config| config.get_json("downloadConversions"))
+        && rules.as_object().is_some_and(|rules| !rules.is_empty())
+    {
+        super::conversion::convert_pages(Path::new(&page_ctx.paths.cache_dir), &rules, &cancel)
+            .await?;
+    }
     let hash = finalize_chapter_files(page_ctx.paths.clone(), download_as_cbz).await?;
     if let Some(hash) = hash {
         page_ctx

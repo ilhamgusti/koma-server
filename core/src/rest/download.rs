@@ -48,11 +48,18 @@ pub async fn download(
     let as_cbz = download_as_cbz(&deps.config);
     let head = method == Method::HEAD;
     let (size, file) = tokio::task::spawn_blocking(move || {
-        let files = ChapterFiles::select(&paths, as_cbz);
         if head {
-            Ok((archive_size(files), None))
+            Ok((
+                crate::chapter::get_chapter_archive_size(&paths, as_cbz).unwrap_or(0),
+                None,
+            ))
         } else {
-            archive_file(files, chapter.manga_id, chapter.id).map(|(size, file)| (size, Some(file)))
+            archive_file(
+                ChapterFiles::select(&paths, as_cbz),
+                chapter.manga_id,
+                chapter.id,
+            )
+            .map(|(size, file)| (size, Some(file)))
         }
     })
     .await
@@ -124,25 +131,6 @@ async fn chapter_with_title(
     let chapter = chapter_from_row(&row, 0)?;
     let title = text(&row, 13)?;
     Ok((chapter, title))
-}
-
-fn archive_size(files: ChapterFiles) -> u64 {
-    match files {
-        ChapterFiles::Archive(cbz) => fs::metadata(cbz).map_or(0, |meta| meta.len()),
-        ChapterFiles::Folder(dir) => folder_size(Path::new(&dir)),
-    }
-}
-
-fn folder_size(dir: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .filter(|entry| entry.path().is_file())
-        .filter_map(|entry| entry.metadata().ok())
-        .map(|meta| meta.len())
-        .sum()
 }
 
 fn archive_file(

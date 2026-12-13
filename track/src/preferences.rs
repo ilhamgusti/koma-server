@@ -110,11 +110,17 @@ impl FileStore {
     }
 
     fn update(&self, change: impl FnOnce(&mut SharedPrefs) -> bool) {
-        if let Ok(mut prefs) = self.prefs.lock()
-            && change(&mut prefs)
-        {
-            let _ = prefs.save();
-            self.snapshot.store(Arc::new(prefs.snapshot()));
+        let Ok(mut prefs) = self.prefs.lock() else {
+            return;
+        };
+        let mut next = prefs.clone();
+        if change(&mut next) {
+            if let Err(error) = next.save() {
+                eprintln!("Saving tracker settings failed: {error}");
+                return;
+            }
+            self.snapshot.store(Arc::new(next.snapshot()));
+            *prefs = next;
         }
     }
 }
@@ -333,4 +339,18 @@ pub fn track_token_expired_key(user_id: i32, tracker_id: i32) -> String {
 #[must_use]
 pub fn score_type_key(user_id: i32, tracker_id: i32) -> String {
     format!("score_type_{user_id}_{tracker_id}")
+}
+
+#[test]
+fn failed_write_is_invisible_and_retryable() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("settings");
+    let path = parent.join("tracker.xml");
+    let store = FileStore::open(path.clone()).unwrap();
+    std::fs::write(&parent, b"x").unwrap();
+    store.put_bool("test", true);
+    assert_eq!(store.get_bool("test"), None);
+    std::fs::remove_file(parent).unwrap();
+    store.put_bool("test", true);
+    assert_eq!(FileStore::open(path).unwrap().get_bool("test"), Some(true));
 }

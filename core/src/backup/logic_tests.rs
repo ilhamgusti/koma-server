@@ -395,6 +395,22 @@ async fn importer_handles_invalid_bytes_and_memo_error() {
     )
     .await
     .expect("restore with error");
+    importer
+        .restore_backup(
+            &conn,
+            1,
+            "bad-memo",
+            &bad_memo,
+            BackupFlags::default(),
+            SyncRestoreMode::None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(
+        importer.get_restore_state("bad-memo"),
+        Some(BackupRestoreState::Failure)
+    );
     assert_eq!(errors.len(), 1);
     assert!(errors[0].contains("Test Manga [Local source]:"));
 }
@@ -764,7 +780,7 @@ async fn create_backup_and_bytes_and_handlers_error_on_db_failure() {
 }
 
 #[tokio::test]
-async fn restore_full_backup_applies_server_and_user_settings() {
+async fn restore_full_backup_applies_settings_but_reports_invalid_chapter() {
     let (_db, conn) = setup_db().await;
     let dir = std::env::temp_dir().join(format!("suwayomi-bk-settings-{}", uuid::Uuid::new_v4()));
     let config = ServerConfig::open(&dir, HashMap::new()).expect("open config");
@@ -785,9 +801,10 @@ async fn restore_full_backup_applies_server_and_user_settings() {
         .await;
     assert_eq!(
         importer.get_restore_state("full-settings"),
-        Some(BackupRestoreState::Success)
+        Some(BackupRestoreState::Failure)
     );
 
+    verify_settings_export(&conn, &config).await;
     let reloaded = ServerConfig::open(&dir, HashMap::new()).expect("reload config");
     assert_eq!(reloaded.get_json("webUIFlavor"), Some(json!("CUSTOM")));
     assert_eq!(reloaded.get_json("webUIInterface"), Some(json!("ELECTRON")));
@@ -865,6 +882,7 @@ async fn restore_with_include_server_settings_false_leaves_server_conf_unchanged
     let full_bytes = include_bytes!("../../tests/fixtures/backup/backup_full.tachibk");
 
     let flags = BackupFlags {
+        include_manga: false,
         include_server_settings: false,
         ..BackupFlags::default()
     };
@@ -954,4 +972,28 @@ async fn restore_legacy_backup_without_user_settings_populates_user_overrides() 
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+async fn verify_settings_export(conn: &crate::db::Connection, config: &ServerConfig) {
+    let bytes = super::export::export_bytes(conn, 1, BackupFlags::default(), Some(config))
+        .await
+        .unwrap();
+    let exported = decode(&bytes).unwrap();
+    let server = exported.server_settings.unwrap();
+    assert_eq!(server.global_update_interval, Some(24.5));
+    assert_eq!(server.download_conversions.len(), 2);
+    assert_eq!(
+        exported.user_settings.unwrap().opds_items_per_page,
+        Some(50)
+    );
+    let excluded = BackupFlags {
+        include_server_settings: false,
+        include_user_settings: false,
+        ..BackupFlags::default()
+    };
+    let bytes = super::export::export_bytes(conn, 1, excluded, Some(config))
+        .await
+        .unwrap();
+    let excluded = decode(&bytes).unwrap();
+    assert!(excluded.server_settings.is_none() && excluded.user_settings.is_none());
 }

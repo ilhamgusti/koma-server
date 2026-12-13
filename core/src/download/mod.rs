@@ -1,3 +1,5 @@
+pub(crate) mod automatic;
+mod conversion;
 pub mod downloader;
 pub mod layout;
 pub mod manager;
