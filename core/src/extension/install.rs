@@ -386,7 +386,7 @@ pub(crate) async fn install_if_wasm(
     dir: &Path,
     index_url: &str,
     pkg_name: &str,
-) -> Result<Option<PathBuf>, Error> {
+) -> Result<Option<StagedPackage>, Error> {
     if !is_pinned(dir, index_url)? {
         return Ok(None);
     }
@@ -402,7 +402,42 @@ pub(crate) async fn install_if_wasm(
     if !has_supported_wasm(extension) {
         return Ok(None);
     }
-    install_extension(dir, index_url, extension).await.map(Some)
+    stage(dir, index_url, extension).await.map(Some)
+}
+
+pub(crate) struct StagedPackage {
+    dir: tempfile::TempDir,
+    path: PathBuf,
+}
+
+pub(crate) async fn stage(
+    dir: &Path,
+    index_url: &str,
+    extension: &NetworkExtension,
+) -> Result<StagedPackage, Error> {
+    let dir = tempfile::tempdir_in(dir)?;
+    let path = install_extension(dir.path(), index_url, extension).await?;
+    Ok(StagedPackage { dir, path })
+}
+
+impl StagedPackage {
+    fn publish(&self, dir: &Path, pkg: &str) -> Result<(), Error> {
+        let wasm = wasm_path(dir, pkg)?;
+        let site = package_path(dir, pkg, "json")?;
+        let (target, obsolete) = if self.path.extension().is_some_and(|ext| ext == "json") {
+            let engines = dir.join("engines");
+            std::fs::create_dir_all(&engines)?;
+            for entry in std::fs::read_dir(self.dir.path().join("engines"))? {
+                let entry = entry?;
+                std::fs::rename(entry.path(), engines.join(entry.file_name()))?;
+            }
+            (site, wasm)
+        } else {
+            (wasm, site)
+        };
+        std::fs::rename(&self.path, target)?;
+        remove(&obsolete)
+    }
 }
 
 pub(crate) async fn install_extension(
@@ -498,24 +533,31 @@ pub(crate) async fn activate_wasm_with(
     registry: &SourceRegistry,
     dir: &Path,
     pkg_name: &str,
-    path: PathBuf,
+    package: StagedPackage,
     loader: &impl WasmLoader,
 ) -> Result<(), Error> {
-    let extensions = match loader.load(registry, path).await {
-        Ok(extensions) if !extensions.is_empty() => extensions,
-        Ok(_) => {
-            let _ = uninstall(dir, pkg_name);
-            return Err(rejected(format!("{pkg_name} could not be loaded")));
-        }
-        Err(error) => {
-            let _ = uninstall(dir, pkg_name);
-            return Err(error.into());
-        }
-    };
+    let staged = SourceRegistry::new();
+    if let Some(config) = registry.config() {
+        staged.set_config(std::sync::Arc::clone(config));
+    }
+    let extensions = loader.load(&staged, package.path.clone()).await?;
+    if extensions.is_empty()
+        || extensions
+            .iter()
+            .any(|(_, manifest)| manifest.pkg != pkg_name)
+    {
+        return Err(rejected(format!("{pkg_name} could not be loaded")));
+    }
+    package.publish(dir, pkg_name)?;
     let new_ids: HashSet<i64> = extensions
         .iter()
         .flat_map(|(_, manifest)| manifest.sources.iter().map(|source| source.id))
         .collect();
+    for &id in &new_ids {
+        if let Some(source) = staged.get(id) {
+            registry.register(id, source);
+        }
+    }
     apk::unload_and_remove_files_keeping(conn, registry, dir, pkg_name, &new_ids).await?;
     for id in apk::source_ids_for_pkg(conn, pkg_name).await? {
         if !new_ids.contains(&id) {
@@ -536,9 +578,9 @@ pub(crate) async fn activate_wasm(
     registry: &SourceRegistry,
     dir: &Path,
     pkg_name: &str,
-    path: PathBuf,
+    package: StagedPackage,
 ) -> Result<(), Error> {
-    activate_wasm_with(conn, registry, dir, pkg_name, path, &DefaultWasmLoader).await
+    activate_wasm_with(conn, registry, dir, pkg_name, package, &DefaultWasmLoader).await
 }
 
 #[cfg(test)]
@@ -935,4 +977,28 @@ mod tests {
         assert!(err.to_string().contains("engine"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+#[tokio::test]
+async fn broken_update_preserves_installed_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::db::open(":memory:").await.unwrap();
+    let installed = wasm_path(dir.path(), "en.demo").unwrap();
+    std::fs::write(&installed, b"previous").unwrap();
+    let temp = tempfile::tempdir_in(dir.path()).unwrap();
+    let path = wasm_path(temp.path(), "en.demo").unwrap();
+    std::fs::write(&path, b"invalid").unwrap();
+    let package = StagedPackage { dir: temp, path };
+    assert!(
+        activate_wasm(
+            &db.connection(),
+            &SourceRegistry::new(),
+            dir.path(),
+            "en.demo",
+            package
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(std::fs::read(installed).unwrap(), b"previous");
 }

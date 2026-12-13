@@ -209,25 +209,33 @@ pub async fn migrate_with_java_candidates(
     turso_path: &Path,
     admin: &AdminCredentials,
 ) -> Result<Report, Error> {
-    let existed = turso_path.exists();
-    let db = crate::db::open(utf8(turso_path)?).await?;
-    let export_dir = turso_path.with_extension("h2-export");
+    let parent = turso_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stage = tempfile::tempdir_in(parent)?;
+    let staged = stage.path().join("migration.db");
+    let fresh = !turso_path.try_exists()?;
+    let path = if fresh { staged.as_path() } else { turso_path };
+    let db = crate::db::open(utf8(path)?).await?;
     let result = run_migration(
         &db,
         java_candidates,
         h2_path,
         server_jar,
-        &export_dir,
+        &stage.path().join("export"),
         admin,
     )
     .await;
-    let _ = tokio::fs::remove_dir_all(&export_dir).await;
-    if result.is_err() && !existed {
-        db.shutdown().await;
-        drop(db);
-        remove_db_files(turso_path).await;
+    db.shutdown().await;
+    drop(db);
+    let report = result?;
+    if fresh {
+        tempfile::TempPath::try_from_path(staged)?
+            .persist_noclobber(turso_path)
+            .map_err(|e| e.error)?;
     }
-    result
+    Ok(report)
 }
 
 async fn run_migration(
@@ -265,7 +273,7 @@ async fn run_migration(
         .as_ref()
         .map(|(username, hash)| (username.as_str(), hash.as_str()));
     let report = import::import(&conn, &tables, export_dir, version, admin_ref).await?;
-    crate::db::maintain(&conn).await;
+    crate::db::maintain_checked(&conn).await?;
     Ok(report)
 }
 
@@ -286,16 +294,6 @@ fn probe_with_candidates(
         }
     }
     Err(last_error)
-}
-
-async fn remove_db_files(path: &Path) {
-    let _ = tokio::fs::remove_file(path).await;
-    let mut wal = path.as_os_str().to_os_string();
-    wal.push("-wal");
-    let _ = tokio::fs::remove_file(PathBuf::from(wal)).await;
-    let mut shm = path.as_os_str().to_os_string();
-    shm.push("-shm");
-    let _ = tokio::fs::remove_file(PathBuf::from(shm)).await;
 }
 
 #[must_use]

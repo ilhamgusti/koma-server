@@ -1435,7 +1435,7 @@ async fn network_changes_refresh_once_per_batch() {
     ]);
     for _ in 0..2 {
         settings::with_host_refresh(&cfg, Some(&registry), || {
-            settings::settings_update_all(&cfg, &values);
+            settings::settings_update_all(&cfg, &values).unwrap();
         });
         assert!(host.is_running().await);
         assert_eq!(spawns.load(Ordering::SeqCst), 2);
@@ -1459,7 +1459,7 @@ async fn settings_update_all_applies_valid_values_only() {
         ("downloadsPath".to_owned(), json!("/definitely/not/here")),
         ("unknownSetting".to_owned(), json!(1)),
     ]);
-    settings::settings_update_all(&cfg, &values);
+    settings::settings_update_all(&cfg, &values).unwrap();
     assert_eq!(cfg.get_json("port"), Some(json!(5000)));
     assert_eq!(cfg.get_json("ip"), Some(json!("0.0.0.0")));
     assert_eq!(cfg.get_json("downloadsPath"), Some(json!("")));

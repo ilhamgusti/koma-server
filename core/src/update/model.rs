@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::library::{Category, Manga};
 
-pub type DownloadAfterUpdateCallback = Arc<dyn Fn(i32, Vec<i32>) + Send + Sync>;
+pub type DownloadAfterUpdateCallback = Arc<dyn Fn(i32, Vec<i32>, f32) + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -186,5 +186,53 @@ impl TimestampStore for MemoryTimestampStore {
 
     fn delete_last_automated_update(&self) {
         self.last_automated_update.store(0, Ordering::Relaxed);
+    }
+}
+
+pub(crate) struct UpdateTimes(std::sync::Mutex<crate::shared_prefs::SharedPrefs>);
+
+impl UpdateTimes {
+    pub(crate) fn open(dir: &std::path::Path) -> std::io::Result<Self> {
+        Ok(Self(std::sync::Mutex::new(
+            crate::shared_prefs::SharedPrefs::open(dir.join("updates.xml"))?,
+        )))
+    }
+
+    fn read(&self, key: &str) -> i64 {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    }
+
+    fn write(&self, key: &str, ms: i64) {
+        let mut prefs = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        prefs.set(key, ms.to_string());
+        if let Err(error) = prefs.save() {
+            eprintln!("Saving library update times: {error}");
+        }
+    }
+}
+
+impl TimestampStore for UpdateTimes {
+    fn last_update(&self) -> i64 {
+        self.read("last")
+    }
+    fn set_last_update(&self, ms: i64) {
+        self.write("last", ms);
+    }
+    fn last_automated_update(&self) -> i64 {
+        self.read("automated")
+    }
+    fn set_last_automated_update(&self, ms: i64) {
+        self.write("automated", ms);
+    }
+    fn delete_last_automated_update(&self) {
+        self.write("automated", 0);
     }
 }

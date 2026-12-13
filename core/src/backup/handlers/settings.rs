@@ -11,15 +11,18 @@ use crate::graphql::api_user::settings_types::duration_to_kotlin_str;
 use crate::graphql::duration::Duration;
 use crate::user::settings::settings_update_all;
 
-pub fn restore(config: &ServerConfig, backup: Option<&BackupServerSettings>) {
+pub fn restore(
+    config: &ServerConfig,
+    backup: Option<&BackupServerSettings>,
+) -> Result<(), crate::config::Error> {
     let Some(backup) = backup else {
-        return;
+        return Ok(());
     };
     let mut values = BTreeMap::new();
     collect_part_a(&mut values, backup);
     collect_part_b(&mut values, backup);
     collect_legacy(config, &mut values, backup);
-    settings_update_all(config, &values);
+    settings_update_all(config, &values)
 }
 
 pub(crate) fn parse_backup_duration(raw: &str) -> Option<String> {
@@ -341,5 +344,123 @@ fn collect_legacy(
             .map(Value::String)
             .collect();
         map.insert("extensionStores".to_owned(), Value::Array(deduped));
+    }
+}
+
+pub(crate) fn conversions_from_json(value: &Value) -> Vec<BackupSettingsDownloadConversionType> {
+    value
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(mime, item)| {
+            let text = |key: &str| item.get(key)?.as_str().map(str::to_owned);
+            Some(BackupSettingsDownloadConversionType {
+                mime_type: Some(mime.clone()),
+                target: Some(text("target")?),
+                compression_level: item.get("compressionLevel").and_then(Value::as_f64),
+                call_timeout: text("callTimeout"),
+                connect_timeout: text("connectTimeout"),
+                headers: item
+                    .get("headers")
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(name, v)| {
+                        Some(crate::backup::BackupSettingsDownloadConversionHeaderType {
+                            name: Some(name.clone()),
+                            value: Some(v.as_str()?.to_owned()),
+                        })
+                    })
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn setting_code(
+    value: Option<&str>,
+    name: fn(i32) -> Option<&'static str>,
+) -> Option<i32> {
+    let expected = value?;
+    (0..)
+        .map_while(|n| name(n).map(|key| (n, key)))
+        .find(|(_, key)| *key == expected)
+        .map(|(n, _)| n)
+}
+
+pub(crate) fn backup(config: &ServerConfig) -> BackupServerSettings {
+    let int = |key| config.i64_value(key).and_then(|n| i32::try_from(n).ok());
+    BackupServerSettings {
+        ip: config.string_value("ip"),
+        port: int("port"),
+        socks_proxy_enabled: config.bool_value("socksProxyEnabled"),
+        socks_proxy_version: int("socksProxyVersion"),
+        socks_proxy_host: config.string_value("socksProxyHost"),
+        socks_proxy_port: config.string_value("socksProxyPort"),
+        web_ui_flavor: setting_code(
+            config.string_value("webUIFlavor").as_deref(),
+            web_ui_flavor_str,
+        ),
+        initial_open_in_browser_enabled: config.bool_value("initialOpenInBrowserEnabled"),
+        web_ui_interface: setting_code(
+            config.string_value("webUIInterface").as_deref(),
+            web_ui_interface_str,
+        ),
+        electron_path: config.string_value("electronPath"),
+        web_ui_channel: setting_code(
+            config.string_value("webUIChannel").as_deref(),
+            web_ui_channel_str,
+        ),
+        web_ui_update_check_interval: config
+            .get_json("webUIUpdateCheckInterval")
+            .and_then(|v| v.as_f64()),
+        download_as_cbz: config.bool_value("downloadAsCbz"),
+        downloads_path: config.string_value("downloadsPath"),
+        max_sources_in_parallel: int("maxSourcesInParallel"),
+        global_update_interval: config
+            .get_json("globalUpdateInterval")
+            .and_then(|v| v.as_f64()),
+        debug_logs_enabled: config.bool_value("debugLogsEnabled"),
+        system_tray_enabled: config.bool_value("systemTrayEnabled"),
+        max_log_files: int("maxLogFiles"),
+        max_log_file_size: config.string_value("maxLogFileSize"),
+        max_log_folder_size: config.string_value("maxLogFolderSize"),
+        backup_path: config.string_value("backupPath"),
+        backup_time: config.string_value("backupTime"),
+        backup_interval: int("backupInterval"),
+        backup_ttl: int("backupTTL"),
+        local_source_path: config.string_value("localSourcePath"),
+        flare_solverr_enabled: config.bool_value("flareSolverrEnabled"),
+        flare_solverr_url: config.string_value("flareSolverrUrl"),
+        flare_solverr_timeout: int("flareSolverrTimeout"),
+        flare_solverr_session_name: config.string_value("flareSolverrSessionName"),
+        flare_solverr_session_ttl: int("flareSolverrSessionTtl"),
+        flare_solverr_as_response_fallback: config.bool_value("flareSolverrAsResponseFallback"),
+        download_conversions: config
+            .get_json("downloadConversions")
+            .as_ref()
+            .map_or_default(conversions_from_json),
+        jwt_audience: config.string_value("jwtAudience"),
+        jwt_token_expiry: config.string_value("jwtTokenExpiry"),
+        jwt_refresh_expiry: config.string_value("jwtRefreshExpiry"),
+        web_ui_enabled: config.bool_value("webUIEnabled"),
+        web_ui_subpath: config.string_value("webUISubpath"),
+        auto_backup_include_manga: config.bool_value("autoBackupIncludeManga"),
+        auto_backup_include_categories: config.bool_value("autoBackupIncludeCategories"),
+        auto_backup_include_chapters: config.bool_value("autoBackupIncludeChapters"),
+        auto_backup_include_tracking: config.bool_value("autoBackupIncludeTracking"),
+        auto_backup_include_history: config.bool_value("autoBackupIncludeHistory"),
+        auto_backup_include_client_data: config.bool_value("autoBackupIncludeClientData"),
+        auto_backup_include_server_settings: config.bool_value("autoBackupIncludeServerSettings"),
+        use_hikari_connection_pool: config.bool_value("useHikariConnectionPool"),
+        kcef_enabled: config.bool_value("kcefEnabled"),
+        extension_stores: config
+            .get_json("extensionStores")
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default(),
+        auto_backup_include_user_settings: config.bool_value("autoBackupIncludeUserSettings"),
+        hikari_max_pool_size: int("hikariMaxPoolSize"),
+        database_schema: config.string_value("databaseSchema"),
+        ..Default::default()
     }
 }

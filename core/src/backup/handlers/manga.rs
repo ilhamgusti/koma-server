@@ -118,52 +118,77 @@ struct BackupChapterRow {
     version: i64,
 }
 
-async fn load_all_manga_metas(
+fn placeholders(count: usize) -> String {
+    std::iter::repeat_n("?", count)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+async fn selected_rows(
+    conn: &Connection,
+    sql: &str,
+    user_id: i32,
+    ids: &[i32],
+) -> Result<crate::db::Rows> {
+    let params = std::iter::once(user_id)
+        .chain(ids.iter().copied())
+        .map(|id| Value::Integer(i64::from(id)));
+    Ok(conn.query(sql, turso::params_from_iter(params)).await?)
+}
+
+async fn load_manga_metas(
     conn: &Connection,
     user_id: i32,
+    ids: &[i32],
 ) -> Result<HashMap<i32, BTreeMap<String, String>>> {
-    let mut rows = conn
-        .query(
-            "SELECT manga_ref, meta_key, value FROM mangameta WHERE user_id = ?1",
-            (user_id,),
-        )
-        .await?;
     let mut map: HashMap<i32, BTreeMap<String, String>> = HashMap::new();
-    while let Some(row) = rows.next().await? {
-        let manga_id = i32::try_from(row.get::<i64>(0)?).unwrap_or(0);
-        map.entry(manga_id)
-            .or_default()
-            .insert(row.get::<String>(1)?, row.get::<String>(2)?);
+    for chunk in ids.chunks(500) {
+        let placeholders = placeholders(chunk.len());
+        let sql = format!(
+            "SELECT manga_ref, meta_key, value FROM mangameta WHERE user_id = ?1 AND manga_ref IN ({placeholders})"
+        );
+        let mut rows = selected_rows(conn, &sql, user_id, chunk).await?;
+        while let Some(row) = rows.next().await? {
+            let manga_id = i32::try_from(row.get::<i64>(0)?).unwrap_or(0);
+            map.entry(manga_id)
+                .or_default()
+                .insert(row.get::<String>(1)?, row.get::<String>(2)?);
+        }
     }
     Ok(map)
 }
 
-async fn load_all_chapter_metas(
+async fn load_chapter_metas(
     conn: &Connection,
     user_id: i32,
+    ids: &[i32],
 ) -> Result<HashMap<i32, BTreeMap<String, String>>> {
-    let mut rows = conn
-        .query(
-            "SELECT chapter_ref, meta_key, value FROM chaptermeta WHERE user_id = ?1",
-            (user_id,),
-        )
-        .await?;
     let mut map: HashMap<i32, BTreeMap<String, String>> = HashMap::new();
-    while let Some(row) = rows.next().await? {
-        let chapter_id = i32::try_from(row.get::<i64>(0)?).unwrap_or(0);
-        map.entry(chapter_id)
-            .or_default()
-            .insert(row.get::<String>(1)?, row.get::<String>(2)?);
+    for chunk in ids.chunks(500) {
+        let placeholders = placeholders(chunk.len());
+        let sql = format!(
+            "SELECT chapter_ref, meta_key, value FROM chaptermeta WHERE user_id = ?1 AND chapter_ref IN (SELECT id FROM chapter WHERE manga IN ({placeholders}))"
+        );
+        let mut rows = selected_rows(conn, &sql, user_id, chunk).await?;
+        while let Some(row) = rows.next().await? {
+            let chapter_id = i32::try_from(row.get::<i64>(0)?).unwrap_or(0);
+            map.entry(chapter_id)
+                .or_default()
+                .insert(row.get::<String>(1)?, row.get::<String>(2)?);
+        }
     }
     Ok(map)
 }
 
-async fn load_all_chapters_by_manga(
+async fn load_chapters_by_manga(
     conn: &Connection,
     user_id: i32,
+    ids: &[i32],
 ) -> Result<HashMap<i32, Vec<BackupChapterRow>>> {
-    let mut rows = conn
-        .query(
+    let mut map: HashMap<i32, Vec<BackupChapterRow>> = HashMap::new();
+    for chunk in ids.chunks(500) {
+        let placeholders = placeholders(chunk.len());
+        let sql = format!(
             "SELECT c.manga, c.id, c.url, c.name, c.scanlator, c.date_upload, c.chapter_number, \
              c.source_order, c.fetched_at, c.memo, \
              COALESCE(cu.read, 0), COALESCE(cu.bookmark, 0), COALESCE(cu.last_page_read, 0), \
@@ -171,92 +196,95 @@ async fn load_all_chapters_by_manga(
              FROM chapter c \
              INNER JOIN mangauser mu ON mu.manga = c.manga AND mu.user_id = ?1 \
              LEFT JOIN chapteruser cu ON cu.chapter = c.id AND cu.user_id = ?1 \
-             ORDER BY c.manga, c.source_order DESC",
-            (user_id,),
-        )
-        .await?;
-    let mut map: HashMap<i32, Vec<BackupChapterRow>> = HashMap::new();
-    while let Some(row) = rows.next().await? {
-        let manga_id = i32::try_from(row.get::<i64>(0)?).unwrap_or(0);
-        map.entry(manga_id).or_default().push(BackupChapterRow {
-            id: i32::try_from(row.get::<i64>(1)?).unwrap_or(0),
-            url: row.get::<String>(2)?,
-            name: row.get::<String>(3)?,
-            scanlator: row.get::<Option<String>>(4)?,
-            date_upload: row.get::<i64>(5)?,
-            chapter_number: row.get::<f64>(6)?,
-            source_order: i32::try_from(row.get::<i64>(7)?).unwrap_or(0),
-            fetched_at: row.get::<i64>(8)?,
-            memo: row.get::<String>(9)?,
-            read: row.get::<i64>(10)? != 0,
-            bookmark: row.get::<i64>(11)? != 0,
-            last_page_read: i32::try_from(row.get::<i64>(12)?).unwrap_or(0),
-            last_read_at: row.get::<i64>(13)?,
-            last_modified_at: row.get::<i64>(14)?,
-            version: row.get::<i64>(15)?,
-        });
+             WHERE c.manga IN ({placeholders}) ORDER BY c.manga, c.source_order DESC"
+        );
+        let mut rows = selected_rows(conn, &sql, user_id, chunk).await?;
+        while let Some(row) = rows.next().await? {
+            let manga_id = i32::try_from(row.get::<i64>(0)?).unwrap_or(0);
+            map.entry(manga_id).or_default().push(BackupChapterRow {
+                id: i32::try_from(row.get::<i64>(1)?).unwrap_or(0),
+                url: row.get::<String>(2)?,
+                name: row.get::<String>(3)?,
+                scanlator: row.get::<Option<String>>(4)?,
+                date_upload: row.get::<i64>(5)?,
+                chapter_number: row.get::<f64>(6)?,
+                source_order: i32::try_from(row.get::<i64>(7)?).unwrap_or(0),
+                fetched_at: row.get::<i64>(8)?,
+                memo: row.get::<String>(9)?,
+                read: row.get::<i64>(10)? != 0,
+                bookmark: row.get::<i64>(11)? != 0,
+                last_page_read: i32::try_from(row.get::<i64>(12)?).unwrap_or(0),
+                last_read_at: row.get::<i64>(13)?,
+                last_modified_at: row.get::<i64>(14)?,
+                version: row.get::<i64>(15)?,
+            });
+        }
     }
     Ok(map)
 }
 
-async fn load_all_manga_categories(
+async fn load_manga_categories(
     conn: &Connection,
     user_id: i32,
+    ids: &[i32],
 ) -> Result<HashMap<i32, Vec<i32>>> {
-    let mut rows = conn
-        .query(
+    let mut map: HashMap<i32, Vec<i32>> = HashMap::new();
+    for chunk in ids.chunks(500) {
+        let placeholders = placeholders(chunk.len());
+        let sql = format!(
             "SELECT cm.manga, c.sort_order \
              FROM categorymanga cm \
              INNER JOIN category c ON cm.category = c.id \
-             WHERE c.user_id = ?1 \
-             ORDER BY c.sort_order ASC",
-            (user_id,),
-        )
-        .await?;
-    let mut map: HashMap<i32, Vec<i32>> = HashMap::new();
-    while let Some(row) = rows.next().await? {
-        let manga_id = i32::try_from(row.get::<i64>(0)?).unwrap_or(0);
-        let sort_order = i32::try_from(row.get::<i64>(1)?).unwrap_or(0);
-        map.entry(manga_id).or_default().push(sort_order);
+             WHERE c.user_id = ?1 AND cm.manga IN ({placeholders}) \
+             ORDER BY c.sort_order ASC"
+        );
+        let mut rows = selected_rows(conn, &sql, user_id, chunk).await?;
+        while let Some(row) = rows.next().await? {
+            let manga_id = i32::try_from(row.get::<i64>(0)?).unwrap_or(0);
+            let sort_order = i32::try_from(row.get::<i64>(1)?).unwrap_or(0);
+            map.entry(manga_id).or_default().push(sort_order);
+        }
     }
     Ok(map)
 }
 
-async fn load_all_tracks_by_manga(
+async fn load_tracks_by_manga(
     conn: &Connection,
     user_id: i32,
+    ids: &[i32],
 ) -> Result<HashMap<i32, Vec<BackupTracking>>> {
-    let mut rows = conn
-        .query(
+    let mut map: HashMap<i32, Vec<BackupTracking>> = HashMap::new();
+    for chunk in ids.chunks(500) {
+        let placeholders = placeholders(chunk.len());
+        let sql = format!(
             "SELECT manga_id, sync_id, library_id, remote_id, title, last_chapter_read, \
              total_chapters, score, status, start_date, finish_date, remote_url, private \
-             FROM trackrecord WHERE user_id = ?1",
-            (user_id,),
-        )
-        .await?;
-    let mut map: HashMap<i32, Vec<BackupTracking>> = HashMap::new();
-    while let Some(row) = rows.next().await? {
-        let manga_id = i32::try_from(row.get::<i64>(0)?).unwrap_or(0);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "last_chapter_read and score are stored as REAL and serialized as protobuf float32"
-        )]
-        let (last_chapter_read, score) = (row.get::<f64>(5)? as f32, row.get::<f64>(7)? as f32);
-        map.entry(manga_id).or_default().push(BackupTracking {
-            sync_id: Some(i32::try_from(row.get::<i64>(1)?).unwrap_or(0)),
-            library_id: Some(row.get::<Option<i64>>(2)?.unwrap_or(0)),
-            media_id_int: Some(0),
-            tracking_url: Some(row.get::<String>(11)?),
-            title: Some(row.get::<String>(4)?),
-            last_chapter_read: Some(last_chapter_read),
-            total_chapters: Some(i32::try_from(row.get::<i64>(6)?).unwrap_or(0)),
-            score: Some(score),
-            status: Some(i32::try_from(row.get::<i64>(8)?).unwrap_or(0)),
-            started_reading_date: Some(row.get::<i64>(9)?),
-            finished_reading_date: Some(row.get::<i64>(10)?),
-            r#private: Some(row.get::<i64>(12)? != 0),
-            media_id: Some(row.get::<i64>(3)?),
-        });
+             FROM trackrecord WHERE user_id = ?1 AND manga_id IN ({placeholders})"
+        );
+        let mut rows = selected_rows(conn, &sql, user_id, chunk).await?;
+        while let Some(row) = rows.next().await? {
+            let manga_id = i32::try_from(row.get::<i64>(0)?).unwrap_or(0);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "last_chapter_read and score are stored as REAL and serialized as protobuf float32"
+            )]
+            let (last_chapter_read, score) = (row.get::<f64>(5)? as f32, row.get::<f64>(7)? as f32);
+            map.entry(manga_id).or_default().push(BackupTracking {
+                sync_id: Some(i32::try_from(row.get::<i64>(1)?).unwrap_or(0)),
+                library_id: Some(row.get::<Option<i64>>(2)?.unwrap_or(0)),
+                media_id_int: Some(0),
+                tracking_url: Some(row.get::<String>(11)?),
+                title: Some(row.get::<String>(4)?),
+                last_chapter_read: Some(last_chapter_read),
+                total_chapters: Some(i32::try_from(row.get::<i64>(6)?).unwrap_or(0)),
+                score: Some(score),
+                status: Some(i32::try_from(row.get::<i64>(8)?).unwrap_or(0)),
+                started_reading_date: Some(row.get::<i64>(9)?),
+                finished_reading_date: Some(row.get::<i64>(10)?),
+                r#private: Some(row.get::<i64>(12)? != 0),
+                media_id: Some(row.get::<i64>(3)?),
+            });
+        }
     }
     Ok(map)
 }
@@ -415,28 +443,29 @@ pub async fn backup(
         return Ok(Vec::new());
     }
 
+    let ids: Vec<_> = raw.iter().map(|row| row.id).collect();
     let mut manga_metas = if flags.include_client_data {
-        load_all_manga_metas(conn, user_id).await?
+        load_manga_metas(conn, user_id, &ids).await?
     } else {
         HashMap::new()
     };
     let mut chapters_by_manga = if flags.include_chapters || flags.include_history {
-        load_all_chapters_by_manga(conn, user_id).await?
+        load_chapters_by_manga(conn, user_id, &ids).await?
     } else {
         HashMap::new()
     };
     let mut chapter_metas = if flags.include_chapters && flags.include_client_data {
-        load_all_chapter_metas(conn, user_id).await?
+        load_chapter_metas(conn, user_id, &ids).await?
     } else {
         HashMap::new()
     };
     let mut categories_by_manga = if flags.include_categories {
-        load_all_manga_categories(conn, user_id).await?
+        load_manga_categories(conn, user_id, &ids).await?
     } else {
         HashMap::new()
     };
     let mut tracks_by_manga = if flags.include_tracking {
-        load_all_tracks_by_manga(conn, user_id).await?
+        load_tracks_by_manga(conn, user_id, &ids).await?
     } else {
         HashMap::new()
     };
@@ -1599,4 +1628,36 @@ async fn restore_inner(
     }
 
     Ok(updated)
+}
+
+#[tokio::test]
+async fn export_loads_only_chapters_for_selected_manga_across_chunks() {
+    let db = crate::db::open(":memory:").await.unwrap();
+    let conn = db.connection();
+    conn.execute(
+        "INSERT INTO manga (id,url,title,source)
+         VALUES (1,'/1','One',0),(2,'/2','Two',0),(502,'/502','Last',0)",
+        (),
+    )
+    .await
+    .unwrap();
+    conn.execute(
+        "INSERT INTO mangauser(manga,user_id,in_library)
+         VALUES (1,1,1),(2,1,1),(502,1,1)",
+        (),
+    )
+    .await
+    .unwrap();
+    conn.execute(
+        "INSERT INTO chapter (id,url,name,date_upload,chapter_number,manga,source_order,fetched_at)
+         VALUES (1,'/1','One',0,1,1,1,0),(2,'/2','Two',0,2,2,1,0),(3,'/3','Last',0,3,502,1,0)",
+        (),
+    )
+    .await
+    .unwrap();
+    let ids: Vec<_> = (1..=502).filter(|id| *id != 2).collect();
+    let chapters = load_chapters_by_manga(&conn, 1, &ids).await.unwrap();
+    assert_eq!(chapters.len(), 2);
+    assert!(!chapters.contains_key(&2));
+    assert!(chapters.contains_key(&502));
 }

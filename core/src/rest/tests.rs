@@ -545,3 +545,18 @@ fn rest_error_status_mapping() {
         StatusCode::INTERNAL_SERVER_ERROR
     );
 }
+
+#[tokio::test]
+async fn folder_download_head_matches_zip_length() {
+    let root = tempfile::tempdir().unwrap();
+    write_file(
+        &root.path().join("dl/mangas/0/Fixture A/Chapter 1/1.jpg"),
+        &[0; 100],
+    );
+    let h = harness(root.path().to_path_buf(), None, &download_seeds()).await;
+    let uri = "/api/v1/chapter/1/download";
+    let (status, _, body) = send(&h.router, "GET", uri).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, headers, _) = send(&h.router, "HEAD", uri).await;
+    assert_eq!(header(&headers, CONTENT_LENGTH), body.len().to_string());
+}

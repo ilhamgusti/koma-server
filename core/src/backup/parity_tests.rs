@@ -136,9 +136,17 @@ async fn restore_and_capture(fixture: &[u8], second_pass: bool) -> (serde_json::
     conn.execute("UPDATE chapteruser SET last_modified_at = 1700000000", ())
         .await
         .unwrap();
-    let exported = create_backup_bytes(&conn, 1, BackupFlags::default())
-        .await
-        .unwrap();
+    let exported = create_backup_bytes(
+        &conn,
+        1,
+        BackupFlags {
+            include_server_settings: false,
+            include_user_settings: false,
+            ..BackupFlags::default()
+        },
+    )
+    .await
+    .unwrap();
     let exported_pb = gunzip(&exported);
     let snapshot = serde_json::json!({
         "errors_pass1": errs1,

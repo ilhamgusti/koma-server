@@ -5,7 +5,7 @@ mod upgrade;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -181,11 +181,22 @@ impl ConfigSnapshot {
     }
 }
 
+type ChangeListener = Box<dyn Fn(&ServerConfig, &str) + Send + Sync>;
+
 pub struct ServerConfig {
+    listener: std::sync::OnceLock<ChangeListener>,
     file: PathBuf,
     props: HashMap<String, (HoconValue, Value)>,
     snapshot: ArcSwap<ConfigSnapshot>,
     write_lock: Mutex<()>,
+}
+
+fn save_config(file: &Path, text: &str) -> io::Result<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(file.parent().unwrap_or_else(|| Path::new(".")))?;
+    tmp.write_all(text.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(file).map_err(|err| err.error)?;
+    Ok(())
 }
 
 impl ServerConfig {
@@ -196,13 +207,14 @@ impl ServerConfig {
             let text = fs::read_to_string(&file)?;
             let parsed = hocon::parse(&text)?;
             if let Some(next) = upgrade::upgrade_parsed(&parsed)? {
-                fs::write(&file, &next)?;
-                merged(&next)?
+                let upgraded = merged(&next)?;
+                save_config(&file, &next)?;
+                upgraded
             } else {
                 merged_config(&parsed)?
             }
         } else {
-            fs::write(&file, REFERENCE)?;
+            save_config(&file, REFERENCE)?;
             merged_config(parsed_reference()?)?
         };
         let snapshot = ConfigSnapshot::from_hocon(server_values(&root_value));
@@ -220,6 +232,7 @@ impl ServerConfig {
             props: parsed_props,
             snapshot: ArcSwap::from_pointee(snapshot),
             write_lock: Mutex::new(()),
+            listener: std::sync::OnceLock::new(),
         })
     }
 
@@ -267,39 +280,59 @@ impl ServerConfig {
         self.with_str(key, str::to_owned)
     }
 
+    pub fn on_change(&self, listener: impl Fn(&Self, &str) + Send + Sync + 'static) {
+        let _ = self.listener.set(Box::new(listener));
+    }
+
+    fn publish(&self, next: ConfigSnapshot) {
+        let previous = self.snapshot.swap(Arc::new(next));
+        if let Some(listener) = self.listener.get() {
+            let current = self.snapshot.load();
+            for key in current.json.keys().chain(
+                previous
+                    .json
+                    .keys()
+                    .filter(|key| !current.json.contains_key(*key)),
+            ) {
+                if current.json.get(key) != previous.json.get(key) && !self.props.contains_key(key)
+                {
+                    listener(self, key);
+                }
+            }
+        }
+    }
+
     pub fn set(&self, key: &str, value: &Value) -> Result<(), Error> {
-        let rendered = render(value);
-        let parsed = parse_internal(&rendered);
-        let parsed_json = to_json(&parsed);
+        self.set_many([(key, value)])
+    }
+
+    pub fn set_many<'a>(
+        &self,
+        entries: impl IntoIterator<Item = (&'a str, &'a Value)>,
+    ) -> Result<(), Error> {
         let _guard = self.write_lock.lock().map_err(|_| Error::Poisoned)?;
         let current = self.snapshot.load();
-        if current
-            .json
-            .get(key)
-            .is_some_and(|existing| same(existing, value))
-        {
+        let changes: IndexMap<_, _> = entries
+            .into_iter()
+            .filter(|(key, value)| !current.json.get(*key).is_some_and(|old| same(old, value)))
+            .map(|(key, value)| (key.to_owned(), render(value)))
+            .collect();
+        if changes.is_empty() {
             return Ok(());
         }
-        let text = fs::read_to_string(&self.file).unwrap_or_default();
-        let next_text = set_server_value(&text, key, &rendered).ok_or(Error::ServerBlock)?;
-        fs::write(&self.file, next_text)?;
-        let mut next = (**current).clone();
-        next.hocon.insert(key.to_owned(), parsed);
-        next.json.insert(key.to_owned(), parsed_json);
-        self.snapshot.store(Arc::new(next));
+        let text = fs::read_to_string(&self.file)?;
+        let next_text = editor::set_server_values(&text, &changes).ok_or(Error::ServerBlock)?;
+        let next = ConfigSnapshot::from_hocon(server_values(&merged(&next_text)?));
+        save_config(&self.file, &next_text)?;
+        self.publish(next);
         Ok(())
     }
 
     pub fn reset(&self) -> Result<(), Error> {
         let _guard = self.write_lock.lock().map_err(|_| Error::Poisoned)?;
-        fs::write(&self.file, REFERENCE)?;
-        let mut next = (**self.snapshot.load()).clone();
-        for (key, value) in server_values(&merged_config(parsed_reference()?)?) {
-            let json = to_json(&value);
-            next.hocon.insert(key.clone(), value);
-            next.json.insert(key, json);
-        }
-        self.snapshot.store(Arc::new(next));
+        let next = ConfigSnapshot::from_hocon(server_values(&merged_config(parsed_reference()?)?));
+        save_config(&self.file, REFERENCE)?;
+        self.publish(next);
         Ok(())
     }
 }
@@ -313,6 +346,25 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("suwayomi-core-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn failed_read_keeps_file_and_reset_drops_extra_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("server.conf");
+        fs::write(
+            &file,
+            format!("{REFERENCE}\nserver.extensionPreferWasm = false\n"),
+        )
+        .unwrap();
+        let cfg = ServerConfig::open(dir.path(), HashMap::new()).unwrap();
+        assert_eq!(cfg.bool_value("extensionPreferWasm"), Some(false));
+        fs::write(&file, [255]).unwrap();
+        assert!(cfg.set("port", &json!(5000)).is_err());
+        assert_eq!(fs::read(file).unwrap(), [255]);
+        assert_eq!(cfg.i64_value("port"), Some(4567));
+        cfg.reset().unwrap();
+        assert_eq!(cfg.bool_value("extensionPreferWasm"), None);
     }
 
     #[test]

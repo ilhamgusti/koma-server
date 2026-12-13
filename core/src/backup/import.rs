@@ -534,7 +534,16 @@ async fn run_restore(
     if sync_mode.is_sync() {
         let _ = clear_syncing_flags(conn, user_id).await;
     }
-    if let Ok((validation, _errors)) = result
+    if let Ok((_, errors)) = &result
+        && !errors.is_empty()
+    {
+        eprintln!(
+            "Backup restore {restore_id} failed for {} titles",
+            errors.len()
+        );
+    }
+    if let Ok((validation, errors)) = result
+        && errors.is_empty()
         && !cancel.is_cancelled()
     {
         crate::db::maintain(conn).await;
@@ -661,8 +670,9 @@ async fn perform_restore_with_progress(
         })?;
         if let Some(config) = env.config {
             crate::user::settings::with_host_refresh(config, env.sources, || {
-                settings::restore(config, backup.server_settings.as_deref());
-            });
+                settings::restore(config, backup.server_settings.as_deref())
+            })
+            .map_err(|err| Error::Invalid(err.to_string()))?;
             sync_restored_stores(&env, config, backup.server_settings.as_deref()).await;
         }
     }

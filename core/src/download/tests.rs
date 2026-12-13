@@ -462,7 +462,7 @@ async fn manager_queue_user_ops_reorder_and_clear() {
     let received = updates_rx.try_recv();
     assert!(received.is_ok());
 
-    manager.clear().await;
+    manager.clear().await.unwrap();
     assert_eq!(manager.status().queue, Vec::<DownloadQueueItem>::new());
 
     let _ = fs::remove_dir_all(&root);
@@ -682,8 +682,8 @@ async fn manager_status_updates_cbz_dequeue_and_restore() {
     assert_eq!(empty_updates.status, Status::Stopped);
     assert_eq!(empty_updates.updates.len(), 0);
 
-    assert_eq!(manager.dequeue(&[]).await, Vec::<i32>::new());
-    assert_eq!(manager.dequeue(&[999]).await, Vec::<i32>::new());
+    assert_eq!(manager.dequeue(&[]).await.unwrap(), Vec::<i32>::new());
+    assert_eq!(manager.dequeue(&[999]).await.unwrap(), Vec::<i32>::new());
 
     manager.enqueue(&[101, 102]).await.unwrap();
 
@@ -693,7 +693,7 @@ async fn manager_status_updates_cbz_dequeue_and_restore() {
     assert_eq!(initial[0].chapter_id, 101);
     assert_eq!(initial[1].chapter_id, 102);
 
-    let removed = manager.dequeue(&[101, 999]).await;
+    let removed = manager.dequeue(&[101, 999]).await.unwrap();
     assert_eq!(removed, vec![101]);
     assert_eq!(load_download_queue(&queue_file), vec![102]);
 
@@ -704,7 +704,7 @@ async fn manager_status_updates_cbz_dequeue_and_restore() {
     assert_eq!(status_msg.queue.len(), 1);
     assert_eq!(status_msg.queue[0].chapter_id, 102);
 
-    manager.clear().await;
+    manager.clear().await.unwrap();
     assert_eq!(load_download_queue(&queue_file), Vec::<i32>::new());
 
     manager.restore_and_resume_downloads().await.unwrap();
@@ -1076,7 +1076,7 @@ async fn race_2_stop_leaves_no_detached_worker() {
         handle.await.unwrap();
     }
 
-    manager.clear().await;
+    manager.clear().await.unwrap();
     let calls_at_clear = fetch_calls.load(Ordering::SeqCst);
     let active_at_clear = active_global.load(Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(120)).await;
@@ -1335,4 +1335,84 @@ async fn lagged_updates_resync_snapshot() {
     let resync = manager.get_download_updates(true);
     assert_eq!(resync.initial.unwrap().len(), 80);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn saved_priority_and_rejected_batch_survive_next_publish() {
+    let root = tempfile::tempdir().unwrap();
+    let (db, _) = setup_db().await;
+    let cfg = make_config(root.path(), false, 0);
+    save_download_queue(&cfg.queue_file, &[102, 101]).unwrap();
+    let q = DownloadQueue::new(db, Arc::new(SourceRegistry::new()), cfg.clone());
+    q.restore_and_resume_downloads().await.unwrap();
+    assert_eq!(q.status().queue[0].chapter_id, 102);
+    assert!(
+        q.reorder(&[
+            ChapterDownloadReorder {
+                chapter_id: 101,
+                to: 0
+            },
+            ChapterDownloadReorder {
+                chapter_id: 102,
+                to: 9
+            }
+        ])
+        .await
+        .is_err()
+    );
+    q.enqueue(&[201]).await.unwrap();
+    assert_eq!(load_download_queue(&cfg.queue_file), [102, 101, 201]);
+}
+
+#[tokio::test]
+async fn failed_queue_saves_reach_callers_and_can_be_retried() {
+    let root = tempfile::tempdir().unwrap();
+    let (db, _) = setup_db().await;
+    let cfg = make_config(root.path(), false, 0);
+    fs::create_dir(&cfg.queue_file).unwrap();
+    let q = DownloadQueue::new(db, Arc::new(SourceRegistry::new()), cfg.clone());
+    assert!(q.enqueue(&[101]).await.is_err());
+    assert!(q.reorder_by_id(101, 0).await.is_err());
+    fs::remove_dir(&cfg.queue_file).unwrap();
+    q.enqueue(&[101]).await.unwrap();
+    assert_eq!(load_download_queue(&cfg.queue_file), [101]);
+}
+
+#[tokio::test]
+async fn new_chapters_respect_user_preferences_and_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let (db, conn) = setup_db().await;
+    let q = DownloadQueue::new(
+        db,
+        Arc::new(SourceRegistry::new()),
+        make_config(root.path(), false, 0),
+    );
+    conn.execute(
+        "INSERT INTO mangauser(manga,user_id,in_library) VALUES (10,1,1),(10,2,1)",
+        (),
+    )
+    .await
+    .unwrap();
+    conn.execute("INSERT INTO usersettings(user_id,key,value) VALUES (1,'autoDownloadNewChapters','true'),(1,'autoDownloadNewChaptersLimit','1')",()).await.unwrap();
+    super::automatic::enqueue_new(&conn, &q, 10, &[101, 102], 0.0)
+        .await
+        .unwrap();
+    assert_eq!(q.status().queue.len(), 0);
+    conn.execute("INSERT INTO usersettings(user_id,key,value) VALUES (1,'excludeEntryWithUnreadChapters','false')",()).await.unwrap();
+    super::automatic::enqueue_new(&conn, &q, 10, &[101, 102], 0.0)
+        .await
+        .unwrap();
+    assert_eq!(q.status().queue.len(), 1);
+    let mut rows = conn
+        .query(
+            "SELECT user_id FROM chapteruser WHERE is_download_requested=1",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+        1
+    );
+    assert!(rows.next().await.unwrap().is_none());
 }

@@ -396,7 +396,10 @@ impl DownloadMutation {
             ctx,
             async {
                 let manager = ctx.data::<Arc<DownloadQueue>>()?;
-                manager.clear().await;
+                manager
+                    .clear()
+                    .await
+                    .map_err(|err| Error::new(err.to_string()))?;
                 Ok(Some(ClearDownloaderPayload {
                     client_mutation_id: input.client_mutation_id,
                     download_status: DownloadStatus::from(&manager.status()),

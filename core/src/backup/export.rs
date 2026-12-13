@@ -22,7 +22,13 @@ pub async fn create_backup(conn: &Connection, user_id: i32, flags: BackupFlags) 
         backup_sources,
         meta,
         server_settings: None,
-        user_settings: None,
+        user_settings: if flags.include_user_settings {
+            Some(Box::new(
+                super::handlers::user_settings::backup(conn, user_id).await?,
+            ))
+        } else {
+            None
+        },
         deletions: Vec::new(),
     })
 }
@@ -32,7 +38,19 @@ pub async fn create_backup_bytes(
     user_id: i32,
     flags: BackupFlags,
 ) -> Result<Vec<u8>> {
-    let backup = create_backup(conn, user_id, flags).await?;
+    export_bytes(conn, user_id, flags, None).await
+}
+
+pub(crate) async fn export_bytes(
+    conn: &Connection,
+    user_id: i32,
+    flags: BackupFlags,
+    config: Option<&crate::config::ServerConfig>,
+) -> Result<Vec<u8>> {
+    let mut backup = create_backup(conn, user_id, flags).await?;
+    if flags.include_server_settings {
+        backup.server_settings = config.map(super::handlers::settings::backup).map(Box::new);
+    }
     tokio::task::spawn_blocking(move || encode_owned(backup))
         .await
         .map_err(|err| Error::Invalid(format!("backup encode task failed: {err}")))?
@@ -57,7 +75,11 @@ pub fn cleanup_automated_backups(backup_dir: &Path, ttl_days: i32, now_ms: i64) 
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !name.starts_with(&prefix) {
+        if !name.ends_with(".tachibk")
+            || !name
+                .strip_prefix(&prefix)
+                .is_some_and(|rest| rest.starts_with(['.', '_']))
+        {
             continue;
         }
         let Ok(metadata) = entry.metadata() else {

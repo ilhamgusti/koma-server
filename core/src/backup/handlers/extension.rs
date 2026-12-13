@@ -4,7 +4,7 @@ use std::path::Path;
 use crate::db::Connection;
 use crate::extension::install;
 use crate::extension::model::NetworkExtension;
-use crate::source::{SourceRegistry, load_wasm_files};
+use crate::source::SourceRegistry;
 
 async fn install_one(
     conn: &Connection,
@@ -13,7 +13,7 @@ async fn install_one(
     index_url: &str,
     extension: &NetworkExtension,
 ) -> bool {
-    let path = match install::install_extension(dir, index_url, extension).await {
+    let path = match install::stage(dir, index_url, extension).await {
         Ok(path) => path,
         Err(error) => {
             eprintln!(
@@ -23,26 +23,11 @@ async fn install_one(
             return false;
         }
     };
-    let loaded = match load_wasm_files(registry, vec![path]).await {
-        Ok(loaded) if !loaded.is_empty() => loaded,
-        Ok(_) => {
-            eprintln!(
-                "Warning: backup restore could not load installed extension {}",
-                extension.package_name
-            );
-            return false;
-        }
-        Err(error) => {
-            eprintln!(
-                "Warning: backup restore failed to load {}: {error}",
-                extension.package_name
-            );
-            return false;
-        }
-    };
-    if let Err(error) = crate::db::persist_wasm_extensions(conn, loaded).await {
+    if let Err(error) =
+        install::activate_wasm(conn, registry, dir, &extension.package_name, path).await
+    {
         eprintln!(
-            "Warning: backup restore failed to persist {}: {error}",
+            "Warning: backup restore failed to activate {}: {error}",
             extension.package_name
         );
         return false;

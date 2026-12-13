@@ -104,6 +104,7 @@ impl ShutdownControl {
 }
 
 struct DeferredStart {
+    config: Arc<ServerConfig>,
     bg: TaskScope,
     downloads: Arc<DownloadQueue>,
     updater: Arc<Updater>,
@@ -171,6 +172,11 @@ impl Running {
             .updater
             .schedule_update_task(deferred.global_update_interval);
         deferred.sync_runtime.start_scheduler();
+        crate::backup::automatic::schedule(
+            &deferred.bg,
+            Arc::clone(&self.database),
+            deferred.config,
+        );
         let downloads = Arc::clone(&deferred.downloads);
         let token = deferred.bg.token().clone();
         deferred.bg.spawn(async move {
@@ -416,6 +422,33 @@ fn build_download_config(
     })
 }
 
+fn bind_runtime_settings(
+    config: &ServerConfig,
+    downloads: &Arc<DownloadQueue>,
+    updater: &Arc<Updater>,
+) {
+    let downloads = Arc::downgrade(downloads);
+    let updater = Arc::downgrade(updater);
+    config.on_change(move |config, key| {
+        let (Some(downloads), Some(updater)) = (downloads.upgrade(), updater.upgrade()) else {
+            return;
+        };
+        match key {
+            "downloadAsCbz" => downloads.set_download_as_cbz(flag(config, key)),
+            "maxSourcesInParallel" => {
+                let max = integer(config, key)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(6)
+                    .clamp(1, 20);
+                drop(downloads.request_max_sources(max));
+                updater.set_max_sources_in_parallel(max);
+            }
+            "globalUpdateInterval" => updater.schedule_update_task(number(config, key)),
+            _ => {}
+        }
+    });
+}
+
 async fn setup_web_ui(
     config: Arc<ServerConfig>,
     layout: &Layout,
@@ -505,15 +538,25 @@ impl Services {
             (*download_config).clone(),
             &bg,
         ));
-        let updater = Arc::new(Updater::with_scope(
+        let updater = Arc::new(Updater::with_options_and_scope(
             db.as_ref().clone(),
             Arc::clone(&sources),
             UpdateConfig {
                 global_update_interval_hours: number(&config, "globalUpdateInterval"),
                 max_sources_in_parallel: download_config.max_sources_in_parallel,
             },
+            Arc::new(
+                crate::update::model::UpdateTimes::open(&layout.settings)
+                    .map_err(|e| fail("loading update times", e))?,
+            ),
+            Some(crate::download::automatic::callback(
+                &bg,
+                &downloads,
+                db.as_ref(),
+            )),
             &bg,
         ));
+        bind_runtime_settings(&config, &downloads, &updater);
         let preferences = TrackerPreferences::new(Arc::new(boot.tracker_store));
         let koreader = Arc::new(KoreaderSyncRuntime::with_scope(
             Arc::clone(&config),
@@ -679,6 +722,7 @@ impl Services {
             database: Arc::clone(&self.db),
         };
         let deferred = DeferredStart {
+            config: Arc::clone(&self.config),
             bg: self.bg,
             downloads: Arc::clone(&self.downloads),
             updater: Arc::clone(&self.updater),
@@ -1058,6 +1102,36 @@ mod tests {
         let text = String::from_utf8_lossy(&bytes).into_owned();
         assert!(text.contains("Missing source 0"), "{text}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn settings_mutations_reconfigure_running_downloads() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let root = tempfile::tempdir().unwrap();
+        let running = start(settings_for(root.path())).await.unwrap();
+        for (query, expected) in [
+            (
+                "mutation { setSettings(input: { settings: { downloadAsCbz: true, maxSourcesInParallel: 2, globalUpdateInterval: 0 } }) { settings { downloadAsCbz } } }",
+                true,
+            ),
+            (
+                "mutation { resetSettings(input: {}) { settings { downloadAsCbz } } }",
+                false,
+            ),
+        ] {
+            let request = Request::post("/api/graphql")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::json!({"query":query}).to_string()))
+                .unwrap();
+            let response = running.router.clone().oneshot(request).await.unwrap();
+            let body = to_bytes(response.into_body(), 65536).await.unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(value.get("errors").is_none(), "{value}");
+            assert_eq!(running.downloads.download_as_cbz(), expected);
+        }
+        running.shutdown.shutdown(Duration::from_secs(2)).await;
     }
 
     #[tokio::test]

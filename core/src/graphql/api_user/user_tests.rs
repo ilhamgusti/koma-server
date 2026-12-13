@@ -608,7 +608,7 @@ async fn set_settings_rejects_invalid_values_for_admins() {
             request(
                 &db,
                 admin(),
-                "mutation { setSettings(input: { settings: { port: 70000 } }) { settings { port } } }",
+                "mutation { setSettings(input: { settings: { port: 70000, excludeCompleted: false } }) { settings { port } } }",
             ),
             &dir,
         ),
@@ -616,6 +616,54 @@ async fn set_settings_rejects_invalid_values_for_admins() {
     .await;
     assert_eq!(errors(&response).len(), 1);
     assert!(errors(&response)[0].starts_with("Validation errors: "));
+    let result = run(
+        &schema(),
+        request(&db, admin(), "{ userSettings { excludeCompleted } }"),
+    )
+    .await;
+    assert_eq!(result["data"]["userSettings"]["excludeCompleted"], true);
+}
+
+#[tokio::test]
+async fn failed_config_writes_roll_back_reader_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database().await;
+    let server = config(dir.path());
+    let execute = |query| run_with_config(&db, &server, query);
+    let set = "mutation { setSettings(input: { settings: { port: 4600, excludeCompleted: false } }) { settings { port } } }";
+    let read = "{ userSettings { excludeCompleted } }";
+    let file = server.file();
+    let original = std::fs::read(file).unwrap();
+    std::fs::write(file, [255]).unwrap();
+    assert_eq!(errors(&execute(set).await).len(), 1);
+    assert_eq!(
+        execute(read).await["data"]["userSettings"]["excludeCompleted"],
+        true
+    );
+    std::fs::write(file, original).unwrap();
+    let applied = execute(set).await;
+    assert!(errors(&applied).is_empty(), "{applied}");
+    std::fs::remove_file(file).unwrap();
+    std::fs::create_dir(file).unwrap();
+    let reset = execute("mutation { resetSettings(input: {}) { settings { port } } }").await;
+    assert_eq!(errors(&reset).len(), 1);
+    assert_eq!(
+        execute(read).await["data"]["userSettings"]["excludeCompleted"],
+        false
+    );
+    assert_eq!(server.i64_value("port"), Some(4600));
+}
+
+async fn run_with_config(
+    db: &Arc<Database>,
+    server: &Arc<crate::config::ServerConfig>,
+    query: &str,
+) -> Value {
+    run(
+        &schema(),
+        request(db, admin(), query).data(Arc::clone(server)),
+    )
+    .await
 }
 
 #[test]

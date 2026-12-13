@@ -1436,7 +1436,11 @@ async fn update_manga_and_chapters_with_source(
         if let Some(callback) = on_new_chapters
             && !chapter_result.inserted_chapter_ids.is_empty()
         {
-            callback(manga_id, chapter_result.inserted_chapter_ids);
+            callback(
+                manga_id,
+                chapter_result.inserted_chapter_ids,
+                chapter_result.prev_latest_chapter_number,
+            );
         }
     }
 

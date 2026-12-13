@@ -28,7 +28,8 @@ const START_DELAY: Duration = Duration::from_secs(1);
 const SQL_CHUNK_SIZE: usize = 500;
 const UPSERT_CHUNK_SIZE: usize = 250;
 
-type PersistReq = (Vec<i32>, Option<oneshot::Sender<()>>);
+type SaveReply = oneshot::Sender<Result<()>>;
+type PersistReq = (Vec<i32>, SaveReply);
 
 struct ActiveWorker {
     id: u64,
@@ -38,7 +39,7 @@ struct ActiveWorker {
 
 enum WaiterAction {
     Stop(oneshot::Sender<()>),
-    Clear(oneshot::Sender<()>),
+    Clear(SaveReply),
     ReduceMax(oneshot::Sender<()>),
 }
 
@@ -50,11 +51,11 @@ struct PendingWaiter {
 enum DownloadCmd {
     Enqueue {
         rows: Vec<(i32, i32, i32, i64)>,
-        reply: oneshot::Sender<()>,
+        reply: SaveReply,
     },
     Dequeue {
         chapter_ids: Vec<i32>,
-        reply: oneshot::Sender<Vec<i32>>,
+        reply: oneshot::Sender<Result<Vec<i32>>>,
     },
     Reorder {
         reorders: Vec<ChapterDownloadReorder>,
@@ -73,7 +74,7 @@ enum DownloadCmd {
         reply: oneshot::Sender<()>,
     },
     Clear {
-        reply: oneshot::Sender<()>,
+        reply: SaveReply,
     },
     SetMaxSources {
         max: usize,
@@ -152,7 +153,7 @@ impl DownloadActor {
         }
     }
 
-    fn persist_queue(&self, done: Option<oneshot::Sender<()>>) {
+    fn persist_queue(&self, done: SaveReply) {
         let ids: Vec<i32> = self.queue.iter().map(|item| item.chapter_id).collect();
         let _ = self.persist_tx.send((ids, done));
     }
@@ -246,7 +247,7 @@ impl DownloadActor {
         }
     }
 
-    fn handle_enqueue(&mut self, rows: Vec<(i32, i32, i32, i64)>, reply: oneshot::Sender<()>) {
+    fn handle_enqueue(&mut self, rows: Vec<(i32, i32, i32, i64)>, reply: SaveReply) {
         let initial_size = self.queue.len();
         let mut index_by_id: HashMap<i32, usize> = self
             .queue
@@ -280,7 +281,7 @@ impl DownloadActor {
             }
         }
         if added.is_empty() {
-            let _ = reply.send(());
+            self.persist_queue(reply);
             return;
         }
         if self.delayed_start.is_none() {
@@ -299,10 +300,10 @@ impl DownloadActor {
                 .collect();
             self.emit_updates(updates);
         }
-        self.persist_queue(Some(reply));
+        self.persist_queue(reply);
     }
 
-    fn handle_dequeue(&mut self, chapter_ids: &[i32], reply: oneshot::Sender<Vec<i32>>) {
+    fn handle_dequeue(&mut self, chapter_ids: &[i32], reply: oneshot::Sender<Result<Vec<i32>>>) {
         let id_set: HashSet<i32> = chapter_ids.iter().copied().collect();
         let mut removed = Vec::new();
         self.queue.retain(|item| {
@@ -313,10 +314,6 @@ impl DownloadActor {
                 true
             }
         });
-        if removed.is_empty() {
-            let _ = reply.send(Vec::new());
-            return;
-        }
         let removed_ids: Vec<i32> = removed.iter().map(|item| item.chapter_id).collect();
         self.publish_status();
         if self.updates_tx.receiver_count() > 0 {
@@ -331,10 +328,10 @@ impl DownloadActor {
             self.emit_updates(updates);
         }
         let (persist_tx, persist_rx) = oneshot::channel();
-        self.persist_queue(Some(persist_tx));
+        self.persist_queue(persist_tx);
         tokio::spawn(async move {
-            let _ = persist_rx.await;
-            let _ = reply.send(removed_ids);
+            let saved = persist_rx.await.unwrap_or(Err(Error::StopDownload));
+            let _ = reply.send(saved.map(|()| removed_ids));
         });
     }
 
@@ -343,27 +340,21 @@ impl DownloadActor {
         reorders: &[ChapterDownloadReorder],
         reply: oneshot::Sender<Result<()>>,
     ) {
-        let mut updates = Vec::new();
+        let mut moves = Vec::with_capacity(reorders.len());
         for &reorder in reorders {
-            if reorder.to < 0 {
-                let _ = reply.send(Err(Error::Invalid(
-                    "'to' must be over or equal to 0".to_owned(),
-                )));
-                return;
-            }
-            let Some(pos) = self
-                .queue
-                .iter()
-                .position(|item| item.chapter_id == reorder.chapter_id)
-            else {
-                continue;
-            };
             let Ok(target) = usize::try_from(reorder.to) else {
                 let _ = reply.send(Err(Error::Invalid(
                     "'to' must be over or equal to 0".to_owned(),
                 )));
                 return;
             };
+            if !self
+                .queue
+                .iter()
+                .any(|item| item.chapter_id == reorder.chapter_id)
+            {
+                continue;
+            }
             if target >= self.queue.len() {
                 let _ = reply.send(Err(Error::Invalid(format!(
                     "'to' index {} out of bounds for queue length {}",
@@ -372,6 +363,17 @@ impl DownloadActor {
                 ))));
                 return;
             }
+            moves.push((reorder, target));
+        }
+        let mut updates = Vec::with_capacity(moves.len());
+        for (reorder, target) in moves {
+            let Some(pos) = self
+                .queue
+                .iter()
+                .position(|item| item.chapter_id == reorder.chapter_id)
+            else {
+                continue;
+            };
             let item = self.queue.remove(pos);
             self.queue.insert(target, item.clone());
             updates.push(DownloadUpdate {
@@ -382,12 +384,7 @@ impl DownloadActor {
         }
         self.publish_status();
         self.emit_updates(updates);
-        let (persist_tx, persist_rx) = oneshot::channel();
-        self.persist_queue(Some(persist_tx));
-        tokio::spawn(async move {
-            let _ = persist_rx.await;
-            let _ = reply.send(Ok(()));
-        });
+        self.persist_queue(reply);
     }
 
     fn handle_stop(&mut self, reply: oneshot::Sender<()>) {
@@ -407,7 +404,7 @@ impl DownloadActor {
         }
     }
 
-    fn handle_clear(&mut self, reply: oneshot::Sender<()>) {
+    fn handle_clear(&mut self, reply: SaveReply) {
         self.delayed_start = None;
         self.restart_after_drain = false;
         let worker_ids = self.cancel_all_workers();
@@ -421,7 +418,7 @@ impl DownloadActor {
         }
     }
 
-    fn finish_clear(&mut self, reply: oneshot::Sender<()>) {
+    fn finish_clear(&mut self, reply: SaveReply) {
         let removed: Vec<DownloadUpdate> = if self.updates_tx.receiver_count() > 0 {
             self.queue
                 .drain(..)
@@ -437,7 +434,7 @@ impl DownloadActor {
         };
         self.publish_status();
         self.emit_updates(removed);
-        self.persist_queue(Some(reply));
+        self.persist_queue(reply);
     }
 
     fn handle_set_max_sources(&mut self, max: usize, reply: oneshot::Sender<()>) {
@@ -603,7 +600,7 @@ impl DownloadActor {
         let _ = reply.send(self.check_item_position(source_id, chapter_id));
     }
 
-    fn handle_worker_finish(&mut self, chapter_id: i32, reply: oneshot::Sender<()>) {
+    fn handle_worker_finish(&mut self, chapter_id: i32, reply: SaveReply) {
         if let Some(item) = self
             .queue
             .iter_mut()
@@ -614,7 +611,7 @@ impl DownloadActor {
         self.emit_single_item(DownloadUpdateType::Finished, chapter_id);
         self.queue.retain(|item| item.chapter_id != chapter_id);
         self.publish_status();
-        self.persist_queue(Some(reply));
+        self.persist_queue(reply);
     }
 
     fn handle_worker_failed(&mut self, chapter_id: i32, message: String) {
@@ -740,10 +737,10 @@ fn spawn_persister(queue_file: PathBuf, scope: &TaskScope) -> mpsc::UnboundedSen
     scope.spawn(async move {
         while let Some((ids, done)) = rx.recv().await {
             let path = queue_file.clone();
-            let _ = tokio::task::spawn_blocking(move || save_download_queue(&path, &ids)).await;
-            if let Some(reply) = done {
-                let _ = reply.send(());
-            }
+            let result = tokio::task::spawn_blocking(move || save_download_queue(&path, &ids))
+                .await
+                .unwrap_or_else(|error| Err(Error::Io(error.to_string())));
+            let _ = done.send(result);
         }
     });
     tx
@@ -859,18 +856,14 @@ impl DownloadQueue {
             .store(download_as_cbz, Ordering::SeqCst);
     }
 
-    pub async fn set_max_sources_in_parallel(&self, max_sources: usize) {
-        let (tx, rx) = oneshot::channel();
-        if self
-            .cmd_tx
-            .send(DownloadCmd::SetMaxSources {
-                max: max_sources,
-                reply: tx,
-            })
-            .is_ok()
-        {
-            let _ = rx.await;
-        }
+    pub(crate) fn request_max_sources(&self, max: usize) -> oneshot::Receiver<()> {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(DownloadCmd::SetMaxSources { max, reply });
+        rx
+    }
+
+    pub async fn set_max_sources_in_parallel(&self, max: usize) {
+        let _ = self.request_max_sources(max).await;
     }
 
     pub async fn get_old_status(&self, status: &DownloadStatus) -> Result<OldDownloadStatus> {
@@ -917,7 +910,7 @@ impl DownloadQueue {
         let ids = tokio::task::spawn_blocking(move || load_download_queue(&path))
             .await
             .map_err(|error| Error::Io(error.to_string()))?;
-        self.enqueue(&ids).await
+        self.enqueue_rows(&ids, true).await
     }
 
     pub async fn enqueue_for_user(&self, user_id: i32, chapter_ids: &[i32]) -> Result<Vec<i32>> {
@@ -960,26 +953,34 @@ impl DownloadQueue {
     }
 
     pub async fn enqueue(&self, chapter_ids: &[i32]) -> Result<()> {
+        self.enqueue_rows(chapter_ids, false).await
+    }
+
+    async fn enqueue_rows(&self, chapter_ids: &[i32], restoring: bool) -> Result<()> {
         if chapter_ids.is_empty() {
             return Ok(());
         }
         let unique_ids = unique_preserving_order(chapter_ids);
         let conn = self.db.connection();
         let mut rows_data = fetch_enqueue_rows_batch(&conn, &unique_ids).await?;
-        rows_data.sort_by_key(|&(_, index, manga_id, _)| (manga_id, index));
-
+        if restoring {
+            let order: HashMap<_, _> = unique_ids
+                .into_iter()
+                .enumerate()
+                .map(|(index, id)| (id, index))
+                .collect();
+            rows_data.sort_by_key(|row| order.get(&row.0).copied());
+        } else {
+            rows_data.sort_by_key(|&(_, index, manga_id, _)| (manga_id, index));
+        }
         let (tx, rx) = oneshot::channel();
-        if self
-            .cmd_tx
+        self.cmd_tx
             .send(DownloadCmd::Enqueue {
                 rows: rows_data,
                 reply: tx,
             })
-            .is_ok()
-        {
-            let _ = rx.await;
-        }
-        Ok(())
+            .map_err(|_| Error::StopDownload)?;
+        rx.await.map_err(|_| Error::StopDownload)?
     }
 
     pub async fn dequeue_for_user(&self, user_id: i32, chapter_ids: &[i32]) -> Result<Vec<i32>> {
@@ -1001,25 +1002,21 @@ impl DownloadQueue {
         if without_request.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(self.dequeue(&without_request).await)
+        self.dequeue(&without_request).await
     }
 
-    pub async fn dequeue(&self, chapter_ids: &[i32]) -> Vec<i32> {
+    pub async fn dequeue(&self, chapter_ids: &[i32]) -> Result<Vec<i32>> {
         if chapter_ids.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let (tx, rx) = oneshot::channel();
-        if self
-            .cmd_tx
+        self.cmd_tx
             .send(DownloadCmd::Dequeue {
                 chapter_ids: chapter_ids.to_vec(),
                 reply: tx,
             })
-            .is_err()
-        {
-            return Vec::new();
-        }
-        rx.await.unwrap_or_default()
+            .map_err(|_| Error::StopDownload)?;
+        rx.await.map_err(|_| Error::StopDownload)?
     }
 
     pub async fn reorder_by_index(&self, chapter_index: i32, manga_id: i32, to: i32) -> Result<()> {
@@ -1065,11 +1062,12 @@ impl DownloadQueue {
         }
     }
 
-    pub async fn clear(&self) {
+    pub async fn clear(&self) -> Result<()> {
         let (tx, rx) = oneshot::channel();
-        if self.cmd_tx.send(DownloadCmd::Clear { reply: tx }).is_ok() {
-            let _ = rx.await;
-        }
+        self.cmd_tx
+            .send(DownloadCmd::Clear { reply: tx })
+            .map_err(|_| Error::StopDownload)?;
+        rx.await.map_err(|_| Error::StopDownload)?
     }
 }
 

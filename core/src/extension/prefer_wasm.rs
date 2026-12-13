@@ -72,7 +72,7 @@ async fn replace_one(
     loader: &impl WasmLoader,
 ) -> bool {
     let pkg_name = extension.package_name.as_str();
-    let path = match install::install_extension(dir, index_url, extension).await {
+    let path = match install::stage(dir, index_url, extension).await {
         Ok(path) => path,
         Err(error) => {
             eprintln!(
