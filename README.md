@@ -5,6 +5,24 @@
   </picture>
 </p>
 
+## Table of Contents
+
+- [Features](#features)
+- [Benchmark against Suwayomi Server](#benchmark-against-suwayomi-server)
+  - [Idle memory after restore](#idle-memory-after-restore)
+- [Quickstart](#quickstart)
+  - [Pre-built Binaries](#pre-built-binaries)
+    - [Example settings](#example-settings)
+  - [Docker](#docker)
+    - [Docker Compose with a bind mount](#docker-compose-with-a-bind-mount)
+    - [Rootless Podman](#rootless-podman)
+  - [Nix / NixOS](#nix--nixos)
+  - [Building from Source](#building-from-source)
+- [Extensions](#extensions)
+  - [APK extensions (JVM bridge)](#apk-extensions-jvm-bridge)
+  - [Byparr and FlareSolverr](#byparr-and-flaresolverr)
+- [License](#license)
+
 # Koma Server
 
 Standalone Rust manga server with Suwayomi GraphQL, REST, OPDS, and WebUI wire compatibility and a WebAssembly (`wasm32-wasip2`) extension runtime.
@@ -113,6 +131,8 @@ See the [configuration reference](config/assets/server-reference.conf) for more 
 
 ### Docker
 
+Koma runs as `koma` (UID/GID `999:999`) and writes to `/data`. A named volume works with both rootful and rootless Docker.
+
 ```bash
 docker run -d \
   --name koma-server \
@@ -121,7 +141,14 @@ docker run -d \
   ghcr.io/koma-reader/koma-server:edge
 ```
 
-Or with Docker Compose:
+#### Docker Compose with a bind mount
+
+The container user needs write access to `./data`. On Linux with rootful Docker and no user namespace remapping, prepare a new directory before starting Compose.
+
+```bash
+mkdir ./data
+sudo chown 999:999 ./data
+```
 
 ```yaml
 services:
@@ -134,6 +161,24 @@ services:
       - ./data:/data
     restart: unless-stopped
 ```
+
+With rootless Docker, container IDs map to different host IDs. Use the named volume in the first example to avoid changing host permissions.
+
+#### Rootless Podman
+
+Map your host user to `999:999` inside the container so Koma can write to a directory you own.
+
+```bash
+mkdir -p ./data
+podman run -d \
+  --name koma-server \
+  --userns=keep-id:uid=999,gid=999 \
+  -p 4567:4567 \
+  -v ./data:/data \
+  ghcr.io/koma-reader/koma-server:edge
+```
+
+On SELinux systems, use `-v ./data:/data:Z` if this directory is private to Koma.
 
 ### Nix / NixOS
 

@@ -9,7 +9,8 @@ FROM debian:bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates tzdata \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --home-dir /data --create-home --shell /usr/sbin/nologin koma
+    && groupadd --system --gid 999 koma \
+    && useradd --system --uid 999 --gid 999 --home-dir /data --create-home --shell /usr/sbin/nologin koma
 
 COPY --from=builder /src/target/release/koma-server /usr/local/bin/koma-server
 
