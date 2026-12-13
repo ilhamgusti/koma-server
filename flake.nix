@@ -23,7 +23,7 @@
           pkgs = nixpkgs.legacyPackages.${system};
           koma-server = pkgs.rustPlatform.buildRustPackage {
             pname = "koma-server";
-            version = "0.1.0";
+            version = "0.3.0";
             src = pkgs.lib.cleanSource ./.;
             cargoLock.lockFile = ./Cargo.lock;
             cargoBuildFlags = [

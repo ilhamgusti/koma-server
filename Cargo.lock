@@ -3806,7 +3806,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "suwayomi-config"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "dirs",
@@ -3817,7 +3817,7 @@ dependencies = [
 
 [[package]]
 name = "suwayomi-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "async-graphql",
@@ -3861,7 +3861,7 @@ dependencies = [
 
 [[package]]
 name = "suwayomi-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "suwayomi-config",
@@ -3872,7 +3872,7 @@ dependencies = [
 
 [[package]]
 name = "suwayomi-source-api"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "serde",
@@ -3883,7 +3883,7 @@ dependencies = [
 
 [[package]]
 name = "suwayomi-source-host"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3910,7 +3910,7 @@ dependencies = [
 
 [[package]]
 name = "suwayomi-track"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",

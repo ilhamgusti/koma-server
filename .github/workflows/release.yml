@@ -119,7 +119,8 @@ jobs:
           RUN apt-get update \
               && apt-get install -y --no-install-recommends ca-certificates tzdata \
               && rm -rf /var/lib/apt/lists/* \
-              && useradd --system --home-dir /data --create-home --shell /usr/sbin/nologin koma
+              && groupadd --system --gid 999 koma \
+              && useradd --system --uid 999 --gid 999 --home-dir /data --create-home --shell /usr/sbin/nologin koma
           COPY ${TARGETARCH}/koma-server /usr/local/bin/koma-server
           VOLUME ["/data"]
           EXPOSE 4567
