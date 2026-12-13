@@ -139,9 +139,10 @@ async fn upsert_category_row(
         *next_order += 1;
         o
     };
+    let is_syncing = i64::from(sync_mode.is_sync());
     let rowid = conn.execute_insert(
-        "INSERT INTO category (name, sort_order, version, uid, last_modified_at, user_id, flags) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO category (name, sort_order, version, uid, last_modified_at, user_id, flags, is_syncing) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         (
             name,
             current_order,
@@ -150,6 +151,7 @@ async fn upsert_category_row(
             last_modified_at,
             user_id,
             flags,
+            is_syncing,
         ),
     )
     .await?;
@@ -200,6 +202,13 @@ pub async fn restore(
         category_ids.push(id);
     }
 
+    if sync_mode.is_sync() {
+        conn.execute(
+            "UPDATE category SET is_syncing = 1 WHERE user_id = ?1",
+            (user_id,),
+        )
+        .await?;
+    }
     normalize_categories(conn, user_id).await?;
     conn.execute(
         "UPDATE category SET is_syncing = 0 WHERE user_id = ?1 AND is_syncing = 1",

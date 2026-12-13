@@ -55,8 +55,8 @@ async fn add_manga_to_library_inner(conn: &Connection, user_id: i32, manga_id: i
     let has_categories = manga_has_categories(conn, manga_id).await?;
     let now = now_epoch_seconds();
     conn.execute(
-        "INSERT INTO mangauser (manga, user_id, in_library, in_library_at, last_modified_at) \
-         VALUES (?1, ?2, 1, ?3, unixepoch()) \
+        "INSERT INTO mangauser (manga, user_id, in_library, in_library_at, version, last_modified_at) \
+         VALUES (?1, ?2, 1, ?3, 1, unixepoch()) \
          ON CONFLICT (manga, user_id) DO UPDATE SET \
          in_library = 1, \
          in_library_at = excluded.in_library_at, \

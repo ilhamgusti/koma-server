@@ -60,6 +60,9 @@ impl UserSettingsMutationRoot {
                     .map_err(|err| Error::new(err.to_string()))?;
             }
         }
+        if let Some(sync) = ctx.data_opt::<std::sync::Arc<crate::syncyomi::SyncRuntime>>() {
+            sync.notify_user_settings_changed(user_id);
+        }
         let user_settings = load_user_settings(&conn, user_id).await;
         Ok(SetUserSettingsPayload {
             client_mutation_id: input.client_mutation_id,
@@ -78,6 +81,9 @@ impl UserSettingsMutationRoot {
         settings::reset_all(&conn, i64::from(user_id))
             .await
             .map_err(|err| Error::new(err.to_string()))?;
+        if let Some(sync) = ctx.data_opt::<std::sync::Arc<crate::syncyomi::SyncRuntime>>() {
+            sync.notify_user_settings_changed(user_id);
+        }
         let user_settings = load_user_settings(&conn, user_id).await;
         Ok(ResetUserSettingsPayload {
             client_mutation_id: input.client_mutation_id,

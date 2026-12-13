@@ -702,7 +702,7 @@ fn build_chapter_user_upsert_sql(
     }
     let placeholders = vec!["?"; columns.len()].join(", ");
     format!(
-        "INSERT INTO chapteruser ({}, last_modified_at) VALUES ({placeholders}, unixepoch()) \
+        "INSERT INTO chapteruser ({}, version, last_modified_at) VALUES ({placeholders}, ?, unixepoch()) \
          ON CONFLICT (chapter, user_id) DO UPDATE SET {}",
         columns.join(", "),
         updates.join(", ")
@@ -731,6 +731,12 @@ fn build_chapter_user_upsert_params(
         params.push(Value::Integer(i64::from(page)));
         params.push(Value::Integer(now));
     }
+    let initial_version = i64::from(
+        is_read == Some(true)
+            || is_bookmarked == Some(true)
+            || last_page_read.is_some_and(|page| page > 0),
+    );
+    params.push(Value::Integer(initial_version));
     params
 }
 

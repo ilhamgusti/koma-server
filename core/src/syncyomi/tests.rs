@@ -442,3 +442,358 @@ fn request_converts_to_reqwest_without_network() {
     );
     assert_eq!(built.headers()["if-none-match"], "\"abc\"");
 }
+
+mod runtime_checks {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use axum::Router;
+    use axum::body::Body;
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::Response;
+    use axum::routing::{get, post};
+    use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
+
+    use crate::backup::BackupImporter;
+    use crate::db::{self, DbPool};
+    use crate::graphql::types::SyncState;
+    use crate::lifecycle::TaskScope;
+    use crate::syncyomi::SyncRuntime;
+    use crate::syncyomi::state::{SyncPrefsStore, V2Commit};
+    use crate::track::http::HttpClient;
+    use crate::track::manager::Trackers;
+    use crate::track::preferences::{MemoryStore, TrackerPreferences};
+    use crate::user::settings as user_settings;
+
+    struct Harness {
+        _dir: tempfile::TempDir,
+        db: DbPool,
+        prefs: Arc<SyncPrefsStore>,
+        scope: TaskScope,
+        runtime: SyncRuntime,
+    }
+
+    impl Harness {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("sync.db");
+            let db = db::open(db_path.to_str().unwrap()).await.unwrap();
+            let prefs = Arc::new(SyncPrefsStore::open(dir.path().join("sync.xml")).unwrap());
+            let scope = TaskScope::new();
+            let http = reqwest::Client::new();
+            let backup = Arc::new(BackupImporter::new());
+            let trackers = Arc::new(Trackers::new(
+                HttpClient::with_client(http.clone()),
+                TrackerPreferences::new(Arc::new(MemoryStore::new())),
+            ));
+            let runtime = SyncRuntime::with_timing(
+                db.clone(),
+                http,
+                backup,
+                trackers,
+                Arc::clone(&prefs),
+                &scope,
+                Duration::from_millis(5),
+                Duration::from_secs(3600),
+            );
+            Self {
+                _dir: dir,
+                db,
+                prefs,
+                scope,
+                runtime,
+            }
+        }
+
+        async fn configure_user(&self, user_id: i32, host: &str, api_key: &str) {
+            let conn = self.db.connection();
+            let uid = i64::from(user_id);
+            user_settings::set(
+                &conn,
+                uid,
+                user_settings::get("syncYomiEnabled").unwrap(),
+                &serde_json::Value::Bool(true),
+            )
+            .await
+            .unwrap();
+            user_settings::set(
+                &conn,
+                uid,
+                user_settings::get("syncYomiHost").unwrap(),
+                &serde_json::Value::String(host.to_owned()),
+            )
+            .await
+            .unwrap();
+            user_settings::set(
+                &conn,
+                uid,
+                user_settings::get("syncYomiApiKey").unwrap(),
+                &serde_json::Value::String(api_key.to_owned()),
+            )
+            .await
+            .unwrap();
+        }
+
+        async fn shutdown(&self) {
+            self.runtime.shutdown();
+            self.scope.cancel();
+            self.db.shutdown().await;
+        }
+    }
+
+    async fn spawn_server(router: Router) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (host, handle)
+    }
+
+    fn reply(status: StatusCode, headers: &[(&str, &str)], bytes: Vec<u8>) -> Response {
+        let mut builder = Response::builder().status(status);
+        for &(name, value) in headers {
+            builder = builder.header(name, value);
+        }
+        builder.body(Body::from(bytes)).unwrap()
+    }
+
+    fn header_val(headers: &HeaderMap, name: &str) -> Option<String> {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    }
+
+    async fn ok_event() -> StatusCode {
+        StatusCode::OK
+    }
+
+    #[tokio::test]
+    async fn v2_multipart_missing_echo_falls_back_to_single_request() {
+        let seen_parts = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let router =
+            Router::new()
+                .route(
+                    "/api/sync/v2/capabilities",
+                    get(|| async {
+                        reply(
+                            StatusCode::OK,
+                            &[("content-type", "application/json")],
+                            br#"{"features":["parts"],"fullSync":{"parts":2}}"#.to_vec(),
+                        )
+                    }),
+                )
+                .route(
+                    "/api/sync/v2/merge",
+                    post(
+                        |State(parts): State<Arc<Mutex<Vec<Option<String>>>>>,
+                         headers: HeaderMap| async move {
+                            let part = header_val(&headers, "x-sync-part");
+                            parts.lock().unwrap().push(part.clone());
+                            let cursor = if part.is_some() { "10" } else { "42" };
+                            reply(
+                                StatusCode::OK,
+                                &[("x-sync-cursor", cursor), ("x-sync-changed", "false")],
+                                Vec::new(),
+                            )
+                        },
+                    ),
+                )
+                .route("/api/sync/event", post(ok_event))
+                .with_state(Arc::clone(&seen_parts));
+
+        let (host, handle) = spawn_server(router).await;
+        let harness = Harness::new().await;
+        harness.configure_user(1, &host, "mp-key").await;
+
+        harness.runtime.ensure_sync(1).await;
+
+        let status = harness.runtime.sync_states().last_sync_state(1).unwrap();
+        assert_eq!(status.state, SyncState::Success);
+        assert_eq!(harness.prefs.sync_cursor(1), 42);
+        assert_eq!(
+            *seen_parts.lock().unwrap(),
+            vec![Some("0/2".to_owned()), None]
+        );
+
+        harness.shutdown().await;
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn v2_multipart_failed_later_part_leaves_cursor_intact() {
+        let seen_parts = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let router =
+            Router::new()
+                .route(
+                    "/api/sync/v2/capabilities",
+                    get(|| async {
+                        reply(
+                            StatusCode::OK,
+                            &[("content-type", "application/json")],
+                            br#"{"features":["parts"],"fullSync":{"parts":2}}"#.to_vec(),
+                        )
+                    }),
+                )
+                .route(
+                    "/api/sync/v2/merge",
+                    post(
+                        |State(parts): State<Arc<Mutex<Vec<Option<String>>>>>,
+                         headers: HeaderMap| async move {
+                            let part = header_val(&headers, "x-sync-part");
+                            parts.lock().unwrap().push(part.clone());
+                            if part.as_deref() == Some("0/2") {
+                                reply(
+                                    StatusCode::OK,
+                                    &[
+                                        ("x-sync-cursor", "25"),
+                                        ("x-sync-changed", "false"),
+                                        ("x-sync-part", "0/2"),
+                                    ],
+                                    Vec::new(),
+                                )
+                            } else {
+                                reply(StatusCode::BAD_REQUEST, &[], b"part failed".to_vec())
+                            }
+                        },
+                    ),
+                )
+                .route("/api/sync/event", post(ok_event))
+                .with_state(Arc::clone(&seen_parts));
+
+        let (host, handle) = spawn_server(router).await;
+        let harness = Harness::new().await;
+        harness.configure_user(1, &host, "mp-fail-key").await;
+        harness
+            .prefs
+            .ensure_endpoint(1, &host, "mp-fail-key")
+            .unwrap();
+        harness
+            .prefs
+            .commit_v2_success(
+                1,
+                &V2Commit {
+                    cursor: 15,
+                    full_requested: true,
+                    full_sync_start_ms: Some(1000),
+                    sent_deleted_categories: &[],
+                    now_ms: 1000,
+                    pushed_at_secs: 1,
+                    mark_schema: true,
+                },
+            )
+            .unwrap();
+
+        harness.runtime.ensure_sync(1).await;
+
+        let status = harness.runtime.sync_states().last_sync_state(1).unwrap();
+        assert_eq!(status.state, SyncState::Error);
+        assert_eq!(harness.prefs.sync_cursor(1), 15);
+        assert_eq!(
+            *seen_parts.lock().unwrap(),
+            vec![Some("0/2".to_owned()), Some("1/2".to_owned())]
+        );
+
+        harness.shutdown().await;
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn account_switch_isolates_cursor_probe_and_pending_deletions() {
+        type MergeLog = Vec<(
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )>;
+
+        #[derive(Default)]
+        struct SwitchState {
+            probes: AtomicUsize,
+            merges: Mutex<MergeLog>,
+        }
+
+        let state = Arc::new(SwitchState::default());
+        let router = Router::new()
+            .route(
+                "/api/sync/v2/capabilities",
+                get(|State(st): State<Arc<SwitchState>>| async move {
+                    st.probes.fetch_add(1, Ordering::SeqCst);
+                    reply(
+                        StatusCode::OK,
+                        &[("content-type", "application/json")],
+                        b"{}".to_vec(),
+                    )
+                }),
+            )
+            .route(
+                "/api/sync/v2/merge",
+                post(
+                    |State(st): State<Arc<SwitchState>>, headers: HeaderMap| async move {
+                        let token = header_val(&headers, "x-api-token");
+                        let cursor = header_val(&headers, "x-sync-cursor");
+                        let full = header_val(&headers, "x-sync-full");
+                        let deleted = header_val(&headers, "x-sync-deleted-categories");
+                        let reply_cursor = if token.as_deref() == Some("key-a") {
+                            "100"
+                        } else {
+                            "5"
+                        };
+                        st.merges
+                            .lock()
+                            .unwrap()
+                            .push((token, cursor, full, deleted));
+                        reply(
+                            StatusCode::OK,
+                            &[("x-sync-cursor", reply_cursor), ("x-sync-changed", "false")],
+                            Vec::new(),
+                        )
+                    },
+                ),
+            )
+            .route("/api/sync/event", post(ok_event))
+            .with_state(Arc::clone(&state));
+
+        let (host, handle) = spawn_server(router).await;
+        let harness = Harness::new().await;
+        harness.configure_user(1, &host, "key-a").await;
+        harness.runtime.ensure_sync(1).await;
+        assert_eq!(harness.prefs.sync_cursor(1), 100);
+
+        harness.runtime.record_category_deleted(1, 77).await;
+        assert_eq!(
+            harness.prefs.pending_deleted_categories(1),
+            vec!["77".to_owned()]
+        );
+
+        harness.configure_user(1, &host, "key-b").await;
+        harness.runtime.ensure_sync(1).await;
+
+        let status = harness.runtime.sync_states().last_sync_state(1).unwrap();
+        assert_eq!(status.state, SyncState::Success);
+        assert_eq!(harness.prefs.sync_cursor(1), 5);
+        assert_eq!(
+            harness.prefs.pending_deleted_categories(1),
+            [] as [String; 0]
+        );
+        assert_eq!(state.probes.load(Ordering::SeqCst), 2);
+        let merges = state.merges.lock().unwrap().clone();
+        assert_eq!(merges.len(), 2);
+        assert_eq!(
+            merges[1],
+            (
+                Some("key-b".to_owned()),
+                Some("0".to_owned()),
+                Some("true".to_owned()),
+                None,
+            )
+        );
+
+        harness.shutdown().await;
+        handle.abort();
+    }
+}

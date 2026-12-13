@@ -140,6 +140,7 @@ fn sample_backup() -> Backup {
         }],
         server_settings: None,
         user_settings: None,
+        deletions: Vec::new(),
     }
 }
 

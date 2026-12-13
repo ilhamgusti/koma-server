@@ -186,7 +186,23 @@ Stores that publish Tachiyomi/Mihon APK extensions work too. The bridge is opt-i
 - **Lifecycle:** the JVM starts on the first call to an APK source and stops after `server.extensionHostIdleMinutes` idle minutes (default 10), so memory goes back down when you are not browsing those sources.
 - **Your own Java:** set `server.extensionHostJava` to a Java 21+ install to skip the runtime download.
 - **Prefer WebAssembly:** when a signed store offers a WebAssembly build of an installed APK that covers all of its sources, Koma replaces the APK automatically and keeps your library. Set `server.extensionPreferWasm = false` to keep APKs and get the WebAssembly build offered as an update instead.
-- **Limits:** sources that need a WebView are not supported. Cloudflare-protected sources work through FlareSolverr (**Settings → Server → Cloudflare**).
+- **Limits:** sources that need a WebView are not supported.
+
+### Byparr and FlareSolverr
+
+Run [Byparr](https://github.com/ThePhaseless/Byparr) or [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) separately. In **Settings → Server → Cloudflare**, enable FlareSolverr and enter the base URL for either service. Koma adds `/v1` automatically. Both WASM and APK sources use these settings.
+
+| Deployment | Example base URL |
+| --- | --- |
+| Koma and solver on the same machine | `http://127.0.0.1:8191` |
+| Docker Compose on a shared network | `http://byparr:8191` or `http://flaresolverr:8191`, using the service name |
+| Koma in Docker Desktop and solver on the host | `http://host.docker.internal:8191` |
+
+Use a trusted endpoint. Solver requests can include source URLs, cookies and POST data. Keep port 8191 private. Koma contacts only the configured service and reports connection failures.
+
+Byparr 3.1.1 navigates with GET and ignores FlareSolverr session names and TTLs. Enable **response fallback** if a source needs the returned page when no clearance cookie is available. Byparr reports HTTP 200 even for some error pages, so leave fallback off unless needed. Koma rejects a Byparr GET page as a substitute for a POST response. FlareSolverr retains its native POST and session support.
+
+Changing solver or SOCKS proxy settings refreshes a running APK host once per save. New calls wait while existing calls finish, for up to 120 seconds. After that limit, unfinished calls fail and the host restarts. Koma reloads extensions before resuming requests. If startup fails, the next request retries. An inactive host stays stopped until needed.
 
 ## License
 

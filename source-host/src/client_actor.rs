@@ -31,6 +31,7 @@ pub(super) struct Rpc {
 pub(super) enum Command {
     Call(Rpc),
     Cancel(u64),
+    Refresh,
     Running(oneshot::Sender<bool>),
     Remember(ExtensionLoad),
 }
@@ -81,20 +82,49 @@ impl Connection {
     }
 
     fn is_idle(&self) -> bool {
-        self.pending.is_empty() && self.replaying.is_empty() && self.queued.is_empty()
+        self.pending.values().all(|rpc| rpc.reply.is_closed())
+            && self.replaying.is_empty()
+            && self.queued.is_empty()
     }
 
     fn is_full(&self) -> bool {
         if self.replaying.is_empty() {
-            self.frames.capacity() == 0
+            self.frames.capacity() == 0 || self.pending.len() >= CAPACITY
         } else {
             self.queued.len() >= CAPACITY
         }
     }
 
-    fn cancel(&mut self, id: u64) {
-        self.pending.remove(&id);
-        self.queued.retain(|rpc| rpc.id != id);
+    async fn drain(&mut self, notifications: &broadcast::Sender<Notification>) {
+        while !self.pending.is_empty() || !self.replaying.is_empty() || !self.queued.is_empty() {
+            let Ok(Some(line)) = self.reader.next_line().await else {
+                break;
+            };
+            if !self.handle_line(&line, notifications) {
+                break;
+            }
+        }
+    }
+
+    async fn retire(mut self, notifications: &broadcast::Sender<Notification>) {
+        let timed_out = tokio::time::timeout(Duration::from_secs(120), self.drain(notifications))
+            .await
+            .is_err();
+        let error = if timed_out {
+            SourceError::Other("APK host refresh timed out after 120 seconds".to_owned())
+        } else {
+            disconnected()
+        };
+        for (_, pending) in self.pending.drain() {
+            let _ = pending.reply.send(Err(error.clone()));
+        }
+        for rpc in self.queued.drain(..) {
+            let _ = rpc.reply.send(Err(error.clone()));
+        }
+        self.writer.abort();
+        if let Some(mut child) = self.child.take() {
+            stop_child(&mut child).await;
+        }
     }
 
     fn call(&mut self, rpc: Rpc) -> bool {
@@ -204,14 +234,18 @@ impl Drop for Connection {
         self.writer.abort();
         if let Some(mut child) = self.child.take() {
             tokio::spawn(async move {
-                if tokio::time::timeout(Duration::from_secs(2), child.wait())
-                    .await
-                    .is_err()
-                {
-                    let _ = child.kill().await;
-                }
+                stop_child(&mut child).await;
             });
         }
+    }
+}
+
+async fn stop_child(child: &mut Child) {
+    if tokio::time::timeout(Duration::from_secs(2), child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
     }
 }
 
@@ -301,7 +335,12 @@ pub(super) async fn run(
             Event::Command(commands.recv().await)
         };
         match event {
-            Event::Command(Some(command)) => actor.handle(command).await,
+            Event::Command(Some(command)) => {
+                if matches!(command, Command::Refresh) {
+                    idle_deadline = None;
+                }
+                actor.handle(command, &notifications).await;
+            }
             Event::Command(None) => break,
             Event::Closed | Event::Idle => {
                 actor.connection = None;
@@ -319,12 +358,23 @@ pub(super) async fn run(
 }
 
 impl HostActor {
-    async fn handle(&mut self, command: Command) {
+    async fn handle(&mut self, command: Command, notifications: &broadcast::Sender<Notification>) {
         match command {
             Command::Call(rpc) => self.call(rpc).await,
             Command::Cancel(id) => {
                 if let Some(connection) = &mut self.connection {
-                    connection.cancel(id);
+                    connection.queued.retain(|rpc| rpc.id != id);
+                    if let Some(pending) = connection.pending.get_mut(&id) {
+                        pending.progress = None;
+                    }
+                }
+            }
+            Command::Refresh => {
+                if let Some(connection) = self.connection.take() {
+                    connection.retire(notifications).await;
+                    if let Err(error) = self.start(None).await {
+                        eprintln!("Could not restart APK host after settings change: {error}");
+                    }
                 }
             }
             Command::Running(reply) => {
@@ -336,6 +386,31 @@ impl HostActor {
                 }
             }
         }
+    }
+
+    async fn start(&mut self, loading: Option<&ExtensionLoad>) -> std::io::Result<()> {
+        let io = (self.spawn)().await?;
+        let replay = self
+            .extensions
+            .iter()
+            .filter(|extension| Some(*extension) != loading)
+            .zip((1..).step_by(2))
+            .map(|(extension, id)| {
+                (
+                    id,
+                    frame(
+                        id,
+                        "ext.load",
+                        &json!({
+                            "jarPath": extension.jar_path,
+                            "className": extension.class_name,
+                        }),
+                    ),
+                )
+            })
+            .collect();
+        self.connection = Some(Connection::open(io, replay));
+        Ok(())
     }
 
     async fn call(&mut self, rpc: Rpc) {
@@ -364,31 +439,9 @@ impl HostActor {
             }
             None => {}
         }
-        if self.connection.is_none() {
-            let Ok(io) = (self.spawn)().await else {
-                let _ = rpc.reply.send(Err(disconnected()));
-                return;
-            };
-            let replay = self
-                .extensions
-                .iter()
-                .filter(|extension| Some(*extension) != loading)
-                .zip((1..).step_by(2))
-                .map(|(extension, id)| {
-                    (
-                        id,
-                        frame(
-                            id,
-                            "ext.load",
-                            &json!({
-                                "jarPath": extension.jar_path,
-                                "className": extension.class_name,
-                            }),
-                        ),
-                    )
-                })
-                .collect();
-            self.connection = Some(Connection::open(io, replay));
+        if self.connection.is_none() && self.start(loading).await.is_err() {
+            let _ = rpc.reply.send(Err(disconnected()));
+            return;
         }
         if let Some(connection) = &mut self.connection
             && !rpc.reply.is_closed()

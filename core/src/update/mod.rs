@@ -16,6 +16,7 @@ pub use model::{
 };
 pub use updater::{
     Updater, any_user_wants_manga_update, load_skip_rules, update_manga_and_chapters,
+    update_manga_and_chapters_with_sync,
 };
 
 use std::fmt;

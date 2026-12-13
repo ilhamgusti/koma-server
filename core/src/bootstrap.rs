@@ -34,6 +34,7 @@ use crate::rest::{RestDeps, RestPaths, rest_router};
 use crate::server::{ServerDeps, SessionStore, SharedWebRoot, server_router, wrap};
 use crate::shared_prefs::SharedPrefs;
 use crate::source::{HostClient, SourceRegistry};
+use crate::syncyomi::{SyncPrefsStore, SyncRuntime};
 use crate::track::http::HttpClient;
 use crate::track::manager::Trackers;
 use crate::track::preferences::{FileStore, TrackerPreferences};
@@ -72,6 +73,7 @@ pub struct ShutdownControl {
     backup: Arc<BackupImporter>,
     downloads: Arc<DownloadQueue>,
     updater: Arc<Updater>,
+    sync_runtime: Arc<SyncRuntime>,
     koreader: Arc<KoreaderSyncRuntime>,
     database: Arc<Database>,
 }
@@ -87,6 +89,7 @@ impl ShutdownControl {
         let remaining = || deadline.saturating_duration_since(Instant::now());
         self.backup.cancel();
         self.updater.shutdown();
+        self.sync_runtime.shutdown();
         shutdown_prefetch();
         let _ = tokio::time::timeout(remaining(), self.koreader.flush_and_shutdown()).await;
         let _ = tokio::time::timeout(remaining(), self.downloads.stop()).await;
@@ -104,6 +107,7 @@ struct DeferredStart {
     bg: TaskScope,
     downloads: Arc<DownloadQueue>,
     updater: Arc<Updater>,
+    sync_runtime: Arc<SyncRuntime>,
     web_ui: Arc<WebInterface>,
     web_ui_sync: bool,
     global_update_interval: f64,
@@ -166,6 +170,7 @@ impl Running {
         deferred
             .updater
             .schedule_update_task(deferred.global_update_interval);
+        deferred.sync_runtime.start_scheduler();
         let downloads = Arc::clone(&deferred.downloads);
         let token = deferred.bg.token().clone();
         deferred.bg.spawn(async move {
@@ -379,6 +384,7 @@ struct Services {
     web_ui_sync: bool,
     web_root: SharedWebRoot,
     sync: Arc<SyncStates>,
+    sync_runtime: Arc<SyncRuntime>,
     koreader: Arc<KoreaderSyncRuntime>,
     backup: Arc<BackupImporter>,
     server_update: Arc<ServerUpdateSource>,
@@ -391,6 +397,92 @@ struct Services {
     layout: Layout,
     http_token: CancellationToken,
     bg: TaskScope,
+}
+
+fn build_download_config(
+    config: &ServerConfig,
+    layout: &Layout,
+    sources: &Arc<SourceRegistry>,
+) -> Arc<DownloadConfig> {
+    Arc::new(DownloadConfig {
+        max_sources_in_parallel: integer(config, "maxSourcesInParallel")
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(6)
+            .max(1),
+        download_as_cbz: flag(config, "downloadAsCbz"),
+        downloads_root: layout.downloads.clone(),
+        queue_file: layout.queue_file(),
+        layout: layout.chapter_layout(sources),
+    })
+}
+
+async fn setup_web_ui(
+    config: Arc<ServerConfig>,
+    layout: &Layout,
+    http: reqwest::Client,
+    bg: TaskScope,
+) -> (Arc<WebInterface>, bool, SharedWebRoot) {
+    let web_ui = Arc::new(WebInterface::with_scope(
+        config,
+        WebUiPaths {
+            web_ui_root: layout.web_ui_root.clone(),
+            web_ui_serve: layout.web_ui_serve.clone(),
+            tmp_dir: std::env::temp_dir(),
+            bundled_zip: None,
+            prefs_file: Some(layout.settings.join("webUI.json")),
+        },
+        WebUiClient::with_client(http),
+        bg,
+    ));
+    let web_ui_sync = match web_ui.prepare_web_ui().await {
+        Ok(needs_sync) => needs_sync,
+        Err(error) => {
+            eprintln!("WebUI setup failed: {error}");
+            false
+        }
+    };
+    let web_root = web_ui.web_root();
+    (web_ui, web_ui_sync, web_root)
+}
+
+fn build_sync_runtime(
+    db: &Database,
+    http: reqwest::Client,
+    backup: &Arc<BackupImporter>,
+    trackers: &Arc<Trackers>,
+    settings_dir: &Path,
+    bg: &TaskScope,
+) -> Result<Arc<SyncRuntime>, BootError> {
+    let sync_prefs = Arc::new(
+        SyncPrefsStore::open(settings_dir.join("sync.xml"))
+            .map_err(|error| fail("sync preferences", error))?,
+    );
+    Ok(Arc::new(SyncRuntime::new(
+        db.clone(),
+        http,
+        Arc::clone(backup),
+        Arc::clone(trackers),
+        sync_prefs,
+        bg,
+    )))
+}
+
+fn attach_sync_hooks(sync_runtime: &Arc<SyncRuntime>, updater: &Updater, backup: &BackupImporter) {
+    updater.attach_sync_runtime(Arc::clone(sync_runtime));
+    let sync_for_backup = Arc::downgrade(sync_runtime);
+    backup.attach_user_settings_listener(Arc::new(move |user_id| {
+        if let Some(sync_runtime) = sync_for_backup.upgrade() {
+            sync_runtime.notify_user_settings_changed(user_id);
+        }
+    }));
+}
+
+fn build_image_cache_dirs(layout: &Layout) -> Arc<ImageCacheDirs> {
+    Arc::new(ImageCacheDirs {
+        thumbnail_downloads_root: layout.thumbnail_downloads().to_string_lossy().into_owned(),
+        temp_thumbnail_cache_root: layout.thumbnails_temp.to_string_lossy().into_owned(),
+        temp_manga_cache_root: layout.manga_cache_temp.to_string_lossy().into_owned(),
+    })
 }
 
 impl Services {
@@ -406,16 +498,7 @@ impl Services {
         let http = suwayomi_source_host::shared_http_client()
             .map_err(|error| fail("HTTP client", error))?
             .clone();
-        let download_config = Arc::new(DownloadConfig {
-            max_sources_in_parallel: integer(&config, "maxSourcesInParallel")
-                .and_then(|value| usize::try_from(value).ok())
-                .unwrap_or(6)
-                .max(1),
-            download_as_cbz: flag(&config, "downloadAsCbz"),
-            downloads_root: layout.downloads.clone(),
-            queue_file: layout.queue_file(),
-            layout: layout.chapter_layout(&sources),
-        });
+        let download_config = build_download_config(&config, &layout, &sources);
         let downloads = Arc::new(DownloadQueue::with_scope(
             db.as_ref().clone(),
             Arc::clone(&sources),
@@ -439,50 +522,40 @@ impl Services {
             std::env::consts::OS,
             bg.clone(),
         ));
-        let web_ui = Arc::new(WebInterface::with_scope(
-            Arc::clone(&config),
-            WebUiPaths {
-                web_ui_root: layout.web_ui_root.clone(),
-                web_ui_serve: layout.web_ui_serve.clone(),
-                tmp_dir: std::env::temp_dir(),
-                bundled_zip: None,
-                prefs_file: Some(layout.settings.join("webUI.json")),
-            },
-            WebUiClient::with_client(http.clone()),
-            bg.clone(),
+        let (web_ui, web_ui_sync, web_root) =
+            setup_web_ui(Arc::clone(&config), &layout, http.clone(), bg.clone()).await;
+        let backup = Arc::new(BackupImporter::with_scope(&bg).with_sources(Arc::clone(&sources)));
+        let trackers = Arc::new(Trackers::new(
+            HttpClient::with_client(http.clone()),
+            preferences,
         ));
-        let web_ui_sync = match web_ui.prepare_web_ui().await {
-            Ok(needs_sync) => needs_sync,
-            Err(error) => {
-                eprintln!("WebUI setup failed: {error}");
-                false
-            }
-        };
-        let web_root = web_ui.web_root();
+        let sync_runtime = build_sync_runtime(
+            db.as_ref(),
+            http.clone(),
+            &backup,
+            &trackers,
+            &layout.settings,
+            &bg,
+        )?;
+        attach_sync_hooks(&sync_runtime, &updater, &backup);
+        let sync = sync_runtime.sync_states();
+        let image_dirs = build_image_cache_dirs(&layout);
+        let cache_dir = Arc::new(CacheDir(layout.cache.clone()));
         Ok(Self {
             web_ui,
             web_ui_sync,
             web_root,
             jwt: Arc::new(JwtSecret(boot.jwt)),
-            sync: Arc::new(SyncStates::default()),
-            backup: Arc::new(BackupImporter::with_scope(&bg).with_sources(Arc::clone(&sources))),
+            sync,
+            sync_runtime,
+            backup,
             server_update: Arc::new(ServerUpdateSource::github(http.clone())),
-            image_dirs: Arc::new(ImageCacheDirs {
-                thumbnail_downloads_root: layout
-                    .thumbnail_downloads()
-                    .to_string_lossy()
-                    .into_owned(),
-                temp_thumbnail_cache_root: layout.thumbnails_temp.to_string_lossy().into_owned(),
-                temp_manga_cache_root: layout.manga_cache_temp.to_string_lossy().into_owned(),
-            }),
-            cache_dir: Arc::new(CacheDir(layout.cache.clone())),
+            image_dirs,
+            cache_dir,
             files: boot.files,
             sessions: Arc::new(SessionStore::new(SESSION_IDLE)),
             localization: Arc::new(boot.localization),
-            trackers: Arc::new(Trackers::new(
-                HttpClient::with_client(http.clone()),
-                preferences,
-            )),
+            trackers,
             db,
             config,
             sources,
@@ -508,6 +581,7 @@ impl Services {
             .data(Arc::clone(&self.koreader))
             .data(Arc::clone(&self.jwt))
             .data(Arc::clone(&self.sync))
+            .data(Arc::clone(&self.sync_runtime))
             .data(Arc::clone(&self.image_dirs))
             .data(Arc::clone(&self.backup))
             .data(Arc::clone(&self.server_update))
@@ -585,6 +659,43 @@ impl Services {
             .merge(Router::new().nest("/api/opds/v1.2", opds.reset_fallback()))
             .merge(server_router(server.clone()));
         wrap(routes, server)
+    }
+
+    fn into_running(self) -> Running {
+        let port = integer(&self.config, "port")
+            .and_then(|value| u16::try_from(value).ok())
+            .unwrap_or(DEFAULT_PORT);
+        let router = nested(self.api(), &text(&self.config, "webUISubpath"));
+        let browser_launch = browser_launch(&self.config);
+        let global_update_interval = number(&self.config, "globalUpdateInterval");
+        let shutdown = ShutdownControl {
+            http_token: self.http_token,
+            bg: self.bg.clone(),
+            backup: Arc::clone(&self.backup),
+            downloads: Arc::clone(&self.downloads),
+            updater: Arc::clone(&self.updater),
+            sync_runtime: Arc::clone(&self.sync_runtime),
+            koreader: Arc::clone(&self.koreader),
+            database: Arc::clone(&self.db),
+        };
+        let deferred = DeferredStart {
+            bg: self.bg,
+            downloads: Arc::clone(&self.downloads),
+            updater: Arc::clone(&self.updater),
+            sync_runtime: Arc::clone(&self.sync_runtime),
+            web_ui: Arc::clone(&self.web_ui),
+            web_ui_sync: self.web_ui_sync,
+            global_update_interval,
+        };
+        Running {
+            router,
+            downloads: self.downloads,
+            port,
+            database: self.db,
+            shutdown,
+            browser_launch,
+            deferred: Some(deferred),
+        }
     }
 }
 
@@ -721,6 +832,29 @@ fn spawn_extension_store_sync(
     });
 }
 
+async fn register_extensions(
+    db: &Database,
+    registry: &SourceRegistry,
+    extensions_dir: &Path,
+    extensions: crate::source::WasmExtensions,
+) -> Result<(), BootError> {
+    let wasm_pkgs: std::collections::HashSet<String> = extensions
+        .iter()
+        .map(|(_, manifest)| manifest.pkg.clone())
+        .collect();
+    db::persist_wasm_extensions(&db.connection(), extensions)
+        .await
+        .map_err(|error| fail("wasm extensions", error))?;
+    crate::extension::apk::register_installed(
+        &db.connection(),
+        registry,
+        extensions_dir,
+        &wasm_pkgs,
+    )
+    .await
+    .map_err(|error| fail("apk extensions", error))
+}
+
 pub async fn start(settings: Overrides) -> Result<Running, BootError> {
     let root = config::root_dir(&settings);
     let (migration_prefs, version) = migrations(&root)?;
@@ -749,21 +883,7 @@ pub async fn start(settings: Overrides) -> Result<Running, BootError> {
     if version < MIGRATIONS_DONE {
         apply_backfill(&root, &db, migration_prefs).await?;
     }
-    let wasm_pkgs: std::collections::HashSet<String> = extensions
-        .iter()
-        .map(|(_, manifest)| manifest.pkg.clone())
-        .collect();
-    db::persist_wasm_extensions(&db.connection(), extensions)
-        .await
-        .map_err(|error| fail("wasm extensions", error))?;
-    crate::extension::apk::register_installed(
-        &db.connection(),
-        &registry,
-        &layout.extensions,
-        &wasm_pkgs,
-    )
-    .await
-    .map_err(|error| fail("apk extensions", error))?;
+    register_extensions(&db, &registry, &layout.extensions, extensions).await?;
     let sources = Arc::new(registry);
     let http_token = CancellationToken::new();
     let bg = TaskScope::new();
@@ -779,46 +899,8 @@ pub async fn start(settings: Overrides) -> Result<Running, BootError> {
         jwt,
         files,
     };
-    let services = Services::build(
-        db,
-        Arc::clone(&config),
-        layout,
-        sources,
-        boot,
-        http_token.clone(),
-        bg.clone(),
-    )
-    .await?;
-    let port = integer(&config, "port")
-        .and_then(|value| u16::try_from(value).ok())
-        .unwrap_or(DEFAULT_PORT);
-    let router = nested(services.api(), &text(&config, "webUISubpath"));
-    let shutdown = ShutdownControl {
-        http_token,
-        bg: bg.clone(),
-        backup: Arc::clone(&services.backup),
-        downloads: Arc::clone(&services.downloads),
-        updater: Arc::clone(&services.updater),
-        koreader: Arc::clone(&services.koreader),
-        database: Arc::clone(&services.db),
-    };
-    let deferred = DeferredStart {
-        bg,
-        downloads: Arc::clone(&services.downloads),
-        updater: Arc::clone(&services.updater),
-        web_ui: Arc::clone(&services.web_ui),
-        web_ui_sync: services.web_ui_sync,
-        global_update_interval: number(&config, "globalUpdateInterval"),
-    };
-    Ok(Running {
-        router,
-        downloads: Arc::clone(&services.downloads),
-        port,
-        database: Arc::clone(&services.db),
-        shutdown,
-        browser_launch: browser_launch(&config),
-        deferred: Some(deferred),
-    })
+    let services = Services::build(db, config, layout, sources, boot, http_token, bg).await?;
+    Ok(services.into_running())
 }
 
 async fn conn(db: &Database) -> Result<crate::db::Connection, BootError> {

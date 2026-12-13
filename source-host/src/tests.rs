@@ -957,6 +957,111 @@ async fn cancelled_rpc_finishes_its_frame_before_next_request() {
 }
 
 #[tokio::test]
+async fn refresh_drains_active_calls_and_replays_before_queued_calls() {
+    let (spawn, mut connections, spawns) = fake_host();
+    let client = HostClient::from_spawner(spawn);
+    client.remember(ExtensionLoad {
+        jar_path: "source.jar".into(),
+        class_name: "Source".into(),
+    });
+    client.refresh();
+    assert!(!client.is_running().await);
+    let call = |method: &'static str| {
+        let client = client.clone();
+        tokio::spawn(async move { client.call::<_, Value>(method, ()).await })
+    };
+    let active = call("active");
+    let mut first = FakeSession::new(connections.recv().await.unwrap());
+    let load = first.request().await;
+    first.complete(&load, json!([])).await;
+    let old = first.request().await;
+    client.refresh();
+    let queued = call("queued");
+    tokio::task::yield_now().await;
+    assert_eq!(spawns.load(Ordering::SeqCst), 1);
+    first.complete(&old, json!(1)).await;
+    assert_eq!(active.await.unwrap().unwrap(), json!(1));
+    let mut second = FakeSession::new(connections.recv().await.unwrap());
+    let replay = second.request().await;
+    assert_eq!(replay["method"], "ext.load");
+    second.complete(&replay, json!([])).await;
+    let next = second.request().await;
+    assert_eq!(next["method"], "queued");
+    second.complete(&next, json!(2)).await;
+    assert_eq!(queued.await.unwrap().unwrap(), json!(2));
+    assert_eq!(spawns.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn refresh_waits_for_jvm_work_after_caller_cancellation() {
+    let (spawn, mut connections, spawns) = fake_host();
+    let client = HostClient::from_spawner(spawn);
+    let active = {
+        let client = client.clone();
+        tokio::spawn(async move { client.call::<_, Value>("cancelled", ()).await })
+    };
+    let mut first = FakeSession::new(connections.recv().await.unwrap());
+    let request = first.request().await;
+    active.abort();
+    assert!(active.await.unwrap_err().is_cancelled());
+    client.refresh();
+    tokio::task::yield_now().await;
+    assert_eq!(spawns.load(Ordering::SeqCst), 1);
+    first.complete(&request, json!(null)).await;
+    assert!(client.is_running().await);
+    assert_eq!(spawns.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn refresh_times_out_without_repeating_the_interrupted_call() {
+    let (spawn, mut connections, spawns) = fake_host();
+    let client = HostClient::from_spawner(spawn);
+    let active = {
+        let client = client.clone();
+        tokio::spawn(async move { client.call::<_, Value>("stalled", ()).await })
+    };
+    let mut first = FakeSession::new(connections.recv().await.unwrap());
+    first.request().await;
+    client.refresh();
+    tokio::task::yield_now().await;
+    tokio::time::advance(std::time::Duration::from_secs(119)).await;
+    assert!(!active.is_finished());
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    assert!(
+        matches!(active.await.unwrap(), Err(SourceError::Other(message)) if message.contains("120 seconds"))
+    );
+    assert!(client.is_running().await);
+    assert_eq!(spawns.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn failed_refresh_retries_startup_on_next_call() {
+    let (spawn, mut connections, _) = fake_host();
+    let attempts = AtomicUsize::new(0);
+    let client = HostClient::from_spawner(Arc::new(move || {
+        if attempts.fetch_add(1, Ordering::SeqCst) == 1 {
+            Box::pin(async { Err(std::io::Error::other("restart failed")) })
+        } else {
+            spawn()
+        }
+    }));
+    for i in 0..2 {
+        let request = {
+            let client = client.clone();
+            tokio::spawn(async move { client.call::<_, Value>("test", ()).await })
+        };
+        let mut session = FakeSession::new(connections.recv().await.unwrap());
+        let rpc = session.request().await;
+        session.complete(&rpc, json!(i)).await;
+        assert_eq!(request.await.unwrap().unwrap(), json!(i));
+        if i == 0 {
+            client.refresh();
+            assert!(!client.is_running().await);
+        }
+    }
+}
+
+#[tokio::test]
 async fn idle_timeout_drops_connection_and_respawns_with_replay() {
     use std::time::Duration;
 

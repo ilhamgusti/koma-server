@@ -19,7 +19,6 @@ use crate::graphql::types::chapter_type::{ChapterType, SyncConflictInfoType};
 use crate::graphql::types::meta_type::{ChapterMetaType, MetaInput};
 use crate::koreader::service::KoreaderSync;
 use crate::source::SourceRegistry;
-use crate::update::update_manga_and_chapters;
 
 #[derive(Default)]
 pub struct ChapterMutation;
@@ -210,44 +209,35 @@ async fn load_chapters_by_ids(
     Ok(out)
 }
 
-async fn apply_chapter_patch(
-    conn: &Connection,
-    user_id: i32,
-    ids: &[i32],
-    patch: &UpdateChapterPatch,
-) -> Result<()> {
-    if ids.is_empty() {
-        return Ok(());
+async fn load_chapter_page_counts(conn: &Connection, ids: &[i32]) -> Result<HashMap<i32, i32>> {
+    let in_clause = in_i32_ids("id", ids);
+    let sql = format!("SELECT id, page_count FROM chapter WHERE {in_clause}");
+    let mut rows = conn
+        .query(&sql, ())
+        .await
+        .map_err(|err| Error::new(err.to_string()))?;
+    let mut page_counts = HashMap::new();
+    while let Some(row) = rows
+        .next()
+        .await
+        .map_err(|err| Error::new(err.to_string()))?
+    {
+        let id = i32::try_from(
+            row.get::<i64>(0)
+                .map_err(|err| Error::new(err.to_string()))?,
+        )
+        .map_err(|err| Error::new(err.to_string()))?;
+        let pc = i32::try_from(
+            row.get::<i64>(1)
+                .map_err(|err| Error::new(err.to_string()))?,
+        )
+        .map_err(|err| Error::new(err.to_string()))?;
+        page_counts.insert(id, pc);
     }
-    if patch.is_read.is_none() && patch.is_bookmarked.is_none() && patch.last_page_read.is_none() {
-        return Ok(());
-    }
-    let mut page_counts: HashMap<i32, i32> = HashMap::new();
-    if patch.last_page_read.is_some() {
-        let in_clause = in_i32_ids("id", ids);
-        let sql = format!("SELECT id, page_count FROM chapter WHERE {in_clause}");
-        let mut rows = conn
-            .query(&sql, ())
-            .await
-            .map_err(|err| Error::new(err.to_string()))?;
-        while let Some(row) = rows
-            .next()
-            .await
-            .map_err(|err| Error::new(err.to_string()))?
-        {
-            let id = i32::try_from(
-                row.get::<i64>(0)
-                    .map_err(|err| Error::new(err.to_string()))?,
-            )
-            .map_err(|err| Error::new(err.to_string()))?;
-            let pc = i32::try_from(
-                row.get::<i64>(1)
-                    .map_err(|err| Error::new(err.to_string()))?,
-            )
-            .map_err(|err| Error::new(err.to_string()))?;
-            page_counts.insert(id, pc);
-        }
-    }
+    Ok(page_counts)
+}
+
+fn build_chapter_patch_sql(patch: &UpdateChapterPatch) -> (String, usize) {
     let mut cols = vec!["user_id", "chapter"];
     let mut updates = Vec::new();
     let mut tracked = Vec::new();
@@ -279,14 +269,35 @@ async fn apply_chapter_patch(
     }
     let placeholders = vec!["?"; cols.len()].join(", ");
     let sql = format!(
-        "INSERT INTO chapteruser ({}, last_modified_at) VALUES ({placeholders}, unixepoch()) ON CONFLICT (user_id, chapter) DO UPDATE SET {}",
+        "INSERT INTO chapteruser ({}, version, last_modified_at) VALUES ({placeholders}, ?, unixepoch()) ON CONFLICT (user_id, chapter) DO UPDATE SET {}",
         cols.join(", "),
         updates.join(", ")
     );
+    (sql, cols.len())
+}
+
+async fn apply_chapter_patch(
+    conn: &Connection,
+    user_id: i32,
+    ids: &[i32],
+    patch: &UpdateChapterPatch,
+) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    if patch.is_read.is_none() && patch.is_bookmarked.is_none() && patch.last_page_read.is_none() {
+        return Ok(());
+    }
+    let page_counts = if patch.last_page_read.is_some() {
+        load_chapter_page_counts(conn, ids).await?
+    } else {
+        HashMap::new()
+    };
+    let (sql, col_count) = build_chapter_patch_sql(patch);
     let now = Utc::now().timestamp();
     crate::db::in_scope(conn, async |conn| -> turso::Result<()> {
         for &chapter_id in ids {
-            let mut params = Vec::with_capacity(cols.len());
+            let mut params = Vec::with_capacity(col_count + 1);
             params.push(SqlValue::Integer(i64::from(user_id)));
             params.push(SqlValue::Integer(i64::from(chapter_id)));
             if let Some(is_read) = patch.is_read {
@@ -295,12 +306,19 @@ async fn apply_chapter_patch(
             if let Some(is_bookmarked) = patch.is_bookmarked {
                 params.push(SqlValue::Integer(i64::from(is_bookmarked)));
             }
+            let mut clamped_page = 0_i32;
             if let Some(last_page) = patch.last_page_read {
                 let max_page = page_counts.get(&chapter_id).copied().unwrap_or(0);
-                let clamped = last_page.min(max_page).max(0);
-                params.push(SqlValue::Integer(i64::from(clamped)));
+                clamped_page = last_page.min(max_page).max(0);
+                params.push(SqlValue::Integer(i64::from(clamped_page)));
                 params.push(SqlValue::Integer(now));
             }
+            let initial_version = i64::from(
+                patch.is_read == Some(true)
+                    || patch.is_bookmarked == Some(true)
+                    || clamped_page > 0,
+            );
+            params.push(SqlValue::Integer(initial_version));
             conn.execute(&sql, params).await?;
         }
         Ok(())
@@ -410,13 +428,15 @@ async fn pull_koreader_progress(
         return Ok(None);
     };
     if result.should_update {
+        let initial_version = i64::from(result.page_read > 0);
         conn.execute(
-            "INSERT INTO chapteruser (user_id, chapter, last_page_read, last_read_at, last_modified_at) VALUES (?1, ?2, ?3, ?4, unixepoch()) ON CONFLICT (user_id, chapter) DO UPDATE SET last_page_read = excluded.last_page_read, last_read_at = excluded.last_read_at, version = CASE WHEN NOT chapteruser.is_syncing AND chapteruser.last_page_read IS NOT excluded.last_page_read THEN chapteruser.version + 1 ELSE chapteruser.version END, last_modified_at = CASE WHEN NOT chapteruser.is_syncing AND chapteruser.last_page_read IS NOT excluded.last_page_read THEN unixepoch() ELSE chapteruser.last_modified_at END",
+            "INSERT INTO chapteruser (user_id, chapter, last_page_read, last_read_at, version, last_modified_at) VALUES (?1, ?2, ?3, ?4, ?5, unixepoch()) ON CONFLICT (user_id, chapter) DO UPDATE SET last_page_read = excluded.last_page_read, last_read_at = excluded.last_read_at, version = CASE WHEN NOT chapteruser.is_syncing AND chapteruser.last_page_read IS NOT excluded.last_page_read THEN chapteruser.version + 1 ELSE chapteruser.version END, last_modified_at = CASE WHEN NOT chapteruser.is_syncing AND chapteruser.last_page_read IS NOT excluded.last_page_read THEN unixepoch() ELSE chapteruser.last_modified_at END",
             (
                 i64::from(user_id),
                 i64::from(chapter_id),
                 i64::from(result.page_read),
                 result.timestamp,
+                initial_version,
             ),
         )
         .await
@@ -493,9 +513,20 @@ impl ChapterMutation {
             let user_id = require_user_id(ctx)?;
             let conn = db_connection(ctx).await?;
             let registry = ctx.data::<Arc<SourceRegistry>>()?;
-            update_manga_and_chapters(&conn, registry, input.manga_id, false, true, None)
-                .await
-                .map_err(|err| Error::new(err.to_string()))?;
+            let sync = ctx
+                .data_opt::<Arc<crate::syncyomi::SyncRuntime>>()
+                .map(Arc::as_ref);
+            crate::update::update_manga_and_chapters_with_sync(
+                &conn,
+                registry,
+                input.manga_id,
+                false,
+                true,
+                None,
+                sync,
+            )
+            .await
+            .map_err(|err| Error::new(err.to_string()))?;
             let sql = format!(
                 "SELECT {} FROM chapter LEFT JOIN chapteruser ON chapter.id = chapteruser.chapter AND chapteruser.user_id = ? WHERE chapter.manga = ? ORDER BY chapter.source_order ASC",
                 ChapterType::SELECT_COLUMNS

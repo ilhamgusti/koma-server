@@ -201,9 +201,18 @@ struct FlareSolverSolution {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FlareSolverResponse {
+    status: String,
     solution: FlareSolverSolution,
     #[serde(default)]
     message: String,
+}
+
+impl FlareSolverSolution {
+    fn has_clearance(&self) -> bool {
+        self.cookies
+            .iter()
+            .any(|cookie| COOKIE_NAMES.contains(&cookie.name.as_str()) && !cookie.value.is_empty())
+    }
 }
 
 struct OriginRequest {
@@ -404,8 +413,20 @@ impl HostHttp {
                 return Err(error);
             }
         };
-        let detected = !flare.message.to_ascii_lowercase().contains("not detected");
-        if detected {
+        if flare.status != "ok" {
+            let error =
+                SourceError::Other(format!("Cloudflare solver reported failure for {host}"));
+            let _ = tx.send(InflightOutcome::Failed(error.clone()));
+            return Err(error);
+        }
+        let byparr_page = flare.message == "Success" && !flare.solution.has_clearance();
+        if byparr_page && request.request.method() != reqwest::Method::GET {
+            let _ = tx.send(InflightOutcome::NotDetected);
+            return Err(SourceError::Other(format!(
+                "Byparr cannot provide a non-GET response for {host}"
+            )));
+        }
+        if !byparr_page && !flare.message.to_ascii_lowercase().contains("not detected") {
             match self.apply_solution(request, host, &flare.solution) {
                 Ok(user_agent) => {
                     let _ = tx.send(InflightOutcome::Bypassed {
@@ -519,11 +540,7 @@ impl HostHttp {
         host: &str,
         solution: &FlareSolverSolution,
     ) -> Result<String, Error> {
-        let has_clearance = solution
-            .cookies
-            .iter()
-            .any(|cookie| COOKIE_NAMES.contains(&cookie.name.as_str()));
-        if !has_clearance {
+        if !solution.has_clearance() {
             return Err(Error::MissingClearance {
                 host: host.to_owned(),
             });
@@ -544,6 +561,7 @@ impl HostHttp {
         if settings.as_response_fallback
             && (200..300).contains(&solution.status)
             && let Some(body) = &solution.response
+            && !body.trim().is_empty()
             && !is_chrome_image_template(body)
         {
             self.set_host_user_agent(host, &solution.user_agent);
@@ -811,6 +829,9 @@ mod tests {
     enum SolverMode {
         Solve,
         NotDetected,
+        Byparr,
+        Empty,
+        Failure,
     }
 
     struct MockState {
@@ -882,16 +903,16 @@ mod tests {
                     ]
                 }
             })),
-            SolverMode::NotDetected => Json(json!({
-                "status": "ok",
-                "message": "Challenge not detected!",
+            mode => Json(json!({
+                "status": if matches!(mode, SolverMode::Failure) { "error" } else { "ok" },
+                "message": if matches!(mode, SolverMode::NotDetected) { "Challenge not detected!" } else { "Success" },
                 "startTimestamp": 1,
                 "endTimestamp": 2,
                 "version": "3.0.0",
                 "solution": {
                     "url": target_url,
                     "status": 200,
-                    "response": "fallback-body",
+                    "response": if matches!(mode, SolverMode::Empty) { " " } else { "fallback-body" },
                     "userAgent": SOLVER_UA,
                     "cookies": []
                 }
@@ -911,7 +932,7 @@ mod tests {
             last_solver_body: Mutex::new(None),
         });
         let router = Router::new()
-            .route("/protected", get(site_handler))
+            .route("/protected", get(site_handler).post(site_handler))
             .route("/v1", post(solver_handler))
             .with_state(Arc::clone(&state));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1012,6 +1033,49 @@ mod tests {
         assert_eq!(state.solver_calls.load(Ordering::SeqCst), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn byparr_fallback_requires_a_successful_nonempty_get() {
+        for (mode, fallback, post, expected) in [
+            (SolverMode::Byparr, true, false, 200),
+            (SolverMode::Byparr, false, false, 403),
+            (SolverMode::Byparr, true, true, 0),
+            (SolverMode::Empty, true, false, 403),
+            (SolverMode::Failure, true, false, 0),
+        ] {
+            let (base_url, state) = start_mock_server(mode, Duration::ZERO).await;
+            let (config, dir) = temp_config();
+            config.set("flareSolverrEnabled", &json!(true)).unwrap();
+            config.set("flareSolverrUrl", &json!(base_url)).unwrap();
+            config
+                .set("flareSolverrAsResponseFallback", &json!(fallback))
+                .unwrap();
+            let http = HostHttp::with_config("InitialAgent/1.0", Some(config)).unwrap();
+            let url = format!("{base_url}/protected");
+            let request = if post {
+                Request::post(url, b"a=b".to_vec())
+            } else {
+                Request::get(url)
+            };
+            let result = http.send(request).await;
+            if expected == 0 {
+                assert!(result.is_err());
+            } else {
+                let response = result.unwrap();
+                assert_eq!(response.code, expected);
+                assert_eq!(
+                    response.text(),
+                    if expected == 200 {
+                        "fallback-body"
+                    } else {
+                        "cf-challenge"
+                    }
+                );
+            }
+            assert_eq!(state.solver_calls.load(Ordering::SeqCst), 1);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[tokio::test]

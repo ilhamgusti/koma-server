@@ -1417,6 +1417,38 @@ fn global_settings_validators_match_the_original() {
 }
 
 #[tokio::test]
+async fn network_changes_refresh_once_per_batch() {
+    use crate::extension::apk::fixture::fake_host_client;
+    use crate::source::SourceRegistry;
+    use std::sync::atomic::Ordering;
+
+    let (_conn, dir) = fresh("network-refresh").await;
+    let cfg = config(&dir);
+    let registry = SourceRegistry::new();
+    let (host, spawns, _) = fake_host_client(dir, Value::Null, std::collections::HashMap::new());
+    registry.set_host_client(host.clone());
+    host.popular(42, 1).await.unwrap();
+    let values = BTreeMap::from([
+        ("flareSolverrEnabled".to_owned(), json!(true)),
+        ("flareSolverrTimeout".to_owned(), json!(88)),
+        ("socksProxyHost".to_owned(), json!("localhost")),
+    ]);
+    for _ in 0..2 {
+        settings::with_host_refresh(&cfg, Some(&registry), || {
+            settings::settings_update_all(&cfg, &values);
+        });
+        assert!(host.is_running().await);
+        assert_eq!(spawns.load(Ordering::SeqCst), 2);
+    }
+    settings::with_host_refresh(&cfg, Some(&registry), || cfg.set("port", &json!(5000))).unwrap();
+    assert!(host.is_running().await);
+    assert_eq!(spawns.load(Ordering::SeqCst), 2);
+    settings::with_host_refresh(&cfg, Some(&registry), || cfg.reset()).unwrap();
+    assert!(host.is_running().await);
+    assert_eq!(spawns.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
 async fn settings_update_all_applies_valid_values_only() {
     let (conn, dir) = fresh("settings-update").await;
     let _ = conn;

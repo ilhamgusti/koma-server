@@ -363,7 +363,7 @@ async fn query_backup_manga_rows(
              WHERE (mu.in_library = 1 AND (?2 = 0 OR mu.last_modified_at >= ?3 OR EXISTS ( \
                  SELECT 1 FROM chapter c \
                  LEFT JOIN chapteruser cu ON cu.chapter = c.id AND cu.user_id = ?1 \
-                 WHERE c.manga = m.id AND (COALESCE(cu.last_modified_at, 0) >= ?3 OR c.fetched_at >= ?3) \
+                 WHERE c.manga = m.id AND (COALESCE(cu.last_modified_at, 0) >= ?3 OR COALESCE(cu.last_read_at, 0) >= ?3 OR c.fetched_at >= ?3) \
              ))) OR (?4 = 1 AND mu.in_library = 0 AND mu.in_library_at > 0 AND mu.last_modified_at >= ?5)",
             (user_id, has_since, since_val, has_removed, removed_val),
         )
@@ -1154,8 +1154,11 @@ async fn restore_remaining_history(
     db_chapters: &HashMap<String, i32>,
     updated_ids: &HashSet<i32>,
     history_map: &HashMap<&str, i64>,
+    sync_mode: SyncRestoreMode,
 ) -> Result<()> {
-    let insert_history = "INSERT INTO chapteruser (chapter, user_id, last_read_at) VALUES (?1, ?2, ?3) \
+    let is_syncing = i64::from(sync_mode.is_sync());
+    let insert_history = "INSERT INTO chapteruser (chapter, user_id, last_read_at, is_syncing) \
+             VALUES (?1, ?2, ?3, ?4) \
              ON CONFLICT (chapter, user_id) DO UPDATE SET \
                  last_read_at = CASE WHEN chapteruser.last_read_at > excluded.last_read_at \
                  THEN chapteruser.last_read_at ELSE excluded.last_read_at END";
@@ -1166,8 +1169,11 @@ async fn restore_remaining_history(
         if let Some(&chapter_id) = db_chapters.get(url)
             && !updated_ids.contains(&chapter_id)
         {
-            conn.execute(insert_history, (chapter_id, user_id, last_read_at))
-                .await?;
+            conn.execute(
+                insert_history,
+                (chapter_id, user_id, last_read_at, is_syncing),
+            )
+            .await?;
         }
     }
     Ok(())
@@ -1236,7 +1242,7 @@ async fn restore_chapters(
         Vec::new()
     };
 
-    if !to_update.is_empty() {
+    let updated_ids = if flags.include_chapters && !to_update.is_empty() {
         update_existing_chapters(
             conn,
             user_id,
@@ -1247,7 +1253,10 @@ async fn restore_chapters(
             sync_mode,
         )
         .await?;
-    }
+        to_update.iter().map(|&(id, _)| id).collect()
+    } else {
+        HashSet::new()
+    };
 
     if flags.include_client_data {
         for (chapter_id, chapter) in inserted_with_meta {
@@ -1261,13 +1270,16 @@ async fn restore_chapters(
         }
     }
 
-    if sync_mode == SyncRestoreMode::None
-        && flags.include_history
-        && !history_map.is_empty()
-        && !db_chapters.is_empty()
-    {
-        let updated_ids: HashSet<i32> = to_update.iter().map(|&(id, _)| id).collect();
-        restore_remaining_history(conn, user_id, &db_chapters, &updated_ids, &history_map).await?;
+    if flags.include_history && !history_map.is_empty() && !db_chapters.is_empty() {
+        restore_remaining_history(
+            conn,
+            user_id,
+            &db_chapters,
+            &updated_ids,
+            &history_map,
+            sync_mode,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -1308,6 +1320,7 @@ async fn restore_tracking(
     manga_id: i32,
     tracks: &[BackupTracking],
     tracker_manager: Option<&Trackers>,
+    sync_mode: SyncRestoreMode,
 ) -> Result<()> {
     if tracks.is_empty() {
         return Ok(());
@@ -1342,18 +1355,43 @@ async fn restore_tracking(
         let library_id = track.library_id.unwrap_or(0);
         let last_ch = f64::from(track.last_chapter_read.unwrap_or(0.0));
         if let Some(&(db_id, db_last_ch)) = existing.get(&sync_id) {
-            conn.execute(
-                "UPDATE trackrecord SET remote_id = ?1, library_id = ?2, last_chapter_read = ?3 \
-                 WHERE id = ?4 AND user_id = ?5",
-                (
-                    remote_id,
-                    library_id,
-                    db_last_ch.max(last_ch),
-                    db_id,
-                    user_id,
-                ),
-            )
-            .await?;
+            if sync_mode.is_sync() {
+                conn.execute(
+                    "UPDATE trackrecord SET remote_id = ?1, library_id = ?2, title = ?3, \
+                     last_chapter_read = ?4, total_chapters = ?5, status = ?6, score = ?7, \
+                     remote_url = ?8, start_date = ?9, finish_date = ?10, private = ?11 \
+                     WHERE id = ?12 AND user_id = ?13",
+                    (
+                        remote_id,
+                        library_id,
+                        track.title.as_deref().unwrap_or(""),
+                        last_ch,
+                        track.total_chapters.unwrap_or(0),
+                        track.status.unwrap_or(0),
+                        f64::from(track.score.unwrap_or(0.0)),
+                        track.tracking_url.as_deref().unwrap_or(""),
+                        track.started_reading_date.unwrap_or(0),
+                        track.finished_reading_date.unwrap_or(0),
+                        i64::from(track.r#private.unwrap_or(false)),
+                        db_id,
+                        user_id,
+                    ),
+                )
+                .await?;
+            } else {
+                conn.execute(
+                    "UPDATE trackrecord SET remote_id = ?1, library_id = ?2, last_chapter_read = ?3 \
+                     WHERE id = ?4 AND user_id = ?5",
+                    (
+                        remote_id,
+                        library_id,
+                        db_last_ch.max(last_ch),
+                        db_id,
+                        user_id,
+                    ),
+                )
+                .await?;
+            }
         } else {
             conn.execute(
                 "INSERT INTO trackrecord (manga_id, sync_id, remote_id, library_id, title, \
@@ -1549,7 +1587,15 @@ async fn restore_inner(
     }
 
     if flags.include_tracking && !keep_local && !manga.tracking.is_empty() {
-        restore_tracking(conn, user_id, manga_id, &manga.tracking, tracker_manager).await?;
+        restore_tracking(
+            conn,
+            user_id,
+            manga_id,
+            &manga.tracking,
+            tracker_manager,
+            sync_mode,
+        )
+        .await?;
     }
 
     Ok(updated)

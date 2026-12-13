@@ -377,17 +377,27 @@ fn collect_sync_fields(
     user: Option<&BackupUserSettings>,
     legacy: Option<&BackupServerSettings>,
 ) {
-    insert_opt(
-        map,
-        "syncYomiEnabled",
-        pick(
-            user,
-            legacy,
-            |u| u.sync_yomi_enabled,
-            |s| s.sync_yomi_enabled,
-        ),
-        Value::Bool,
+    let imported_enabled = pick(
+        user,
+        legacy,
+        |u| u.sync_yomi_enabled,
+        |s| s.sync_yomi_enabled,
     );
+    let imported_host = pick_str(
+        user,
+        legacy,
+        |u| u.sync_yomi_host.as_deref(),
+        |s| s.sync_yomi_host.as_deref(),
+    );
+    let imported_api_key = pick_str(
+        user,
+        legacy,
+        |u| u.sync_yomi_api_key.as_deref(),
+        |s| s.sync_yomi_api_key.as_deref(),
+    );
+    if imported_enabled.is_some() || imported_host.is_some() || imported_api_key.is_some() {
+        map.insert("syncYomiEnabled".to_owned(), Value::Bool(false));
+    }
     insert_opt(
         map,
         "syncInterval",
@@ -400,28 +410,12 @@ fn collect_sync_fields(
         .and_then(parse_backup_duration),
         Value::String,
     );
-    insert_opt(
-        map,
-        "syncYomiHost",
-        pick_str(
-            user,
-            legacy,
-            |u| u.sync_yomi_host.as_deref(),
-            |s| s.sync_yomi_host.as_deref(),
-        ),
-        |v| Value::String(v.to_owned()),
-    );
-    insert_opt(
-        map,
-        "syncYomiApiKey",
-        pick_str(
-            user,
-            legacy,
-            |u| u.sync_yomi_api_key.as_deref(),
-            |s| s.sync_yomi_api_key.as_deref(),
-        ),
-        |v| Value::String(v.to_owned()),
-    );
+    insert_opt(map, "syncYomiHost", imported_host, |v| {
+        Value::String(v.to_owned())
+    });
+    insert_opt(map, "syncYomiApiKey", imported_api_key, |v| {
+        Value::String(v.to_owned())
+    });
     insert_opt(
         map,
         "syncDataManga",

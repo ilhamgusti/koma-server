@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use indexmap::IndexMap;
@@ -16,6 +16,7 @@ use crate::library::{
 use crate::lifecycle::TaskScope;
 use crate::manga::{fetch_manga_and_chapters, update_manga_details};
 use crate::source::SourceRegistry;
+use crate::syncyomi::SyncRuntime;
 use crate::user::settings as user_settings;
 
 use super::filter::{
@@ -182,6 +183,7 @@ impl UpdaterSnapshot {
 struct UpdaterHandle {
     db: DbPool,
     timestamps: Arc<dyn TimestampStore>,
+    sync_runtime: Arc<OnceLock<Arc<SyncRuntime>>>,
     cmd_tx: mpsc::UnboundedSender<ActorCommand>,
     snapshot_rx: watch::Receiver<Arc<UpdaterSnapshot>>,
     status_tx: watch::Sender<Arc<UpdateStatus>>,
@@ -250,6 +252,7 @@ impl Updater {
         let (snapshot_tx, snapshot_rx) = watch::channel(Arc::new(UpdaterSnapshot::default()));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let child_scope = scope.child();
+        let sync_runtime = Arc::new(OnceLock::new());
 
         let actor = UpdaterActor::new(ActorInit {
             cmd_rx,
@@ -257,6 +260,7 @@ impl Updater {
             registry,
             timestamps: Arc::clone(&timestamps),
             on_new_chapters,
+            sync_runtime: Arc::clone(&sync_runtime),
             max_sources_in_parallel: clamped_max,
             snapshot_tx,
             status_tx: status_tx.clone(),
@@ -269,6 +273,7 @@ impl Updater {
             inner: Arc::new(UpdaterHandle {
                 db,
                 timestamps,
+                sync_runtime,
                 cmd_tx,
                 snapshot_rx,
                 status_tx,
@@ -276,6 +281,10 @@ impl Updater {
                 scope: child_scope,
             }),
         }
+    }
+
+    pub fn attach_sync_runtime(&self, sync: Arc<SyncRuntime>) {
+        let _ = self.inner.sync_runtime.set(sync);
     }
 
     pub fn shutdown(&self) {
@@ -348,6 +357,9 @@ impl Updater {
         force_all: bool,
         automated_update: bool,
     ) -> Result<()> {
+        if let Some(sync) = self.inner.sync_runtime.get() {
+            sync.ensure_sync(user_id).await;
+        }
         self.save_last_update_timestamp();
         let clear_flag = clear == Some(true);
         let (begin_tx, begin_rx) = oneshot::channel();
@@ -464,6 +476,7 @@ struct ActorInit {
     registry: Arc<SourceRegistry>,
     timestamps: Arc<dyn TimestampStore>,
     on_new_chapters: Option<DownloadAfterUpdateCallback>,
+    sync_runtime: Arc<OnceLock<Arc<SyncRuntime>>>,
     max_sources_in_parallel: usize,
     snapshot_tx: watch::Sender<Arc<UpdaterSnapshot>>,
     status_tx: watch::Sender<Arc<UpdateStatus>>,
@@ -477,6 +490,7 @@ struct UpdaterActor {
     registry: Arc<SourceRegistry>,
     timestamps: Arc<dyn TimestampStore>,
     on_new_chapters: Option<DownloadAfterUpdateCallback>,
+    sync_runtime: Arc<OnceLock<Arc<SyncRuntime>>>,
     epoch: u64,
     epoch_token: CancellationToken,
     shutdown: CancellationToken,
@@ -517,6 +531,7 @@ impl UpdaterActor {
             registry: init.registry,
             timestamps: init.timestamps,
             on_new_chapters: init.on_new_chapters,
+            sync_runtime: init.sync_runtime,
             epoch: 0,
             epoch_token: CancellationToken::new(),
             shutdown: init.shutdown,
@@ -784,9 +799,10 @@ impl UpdaterActor {
             return;
         }
         let db = self.db.clone();
+        let sync_runtime = Arc::clone(&self.sync_runtime);
         let epoch = self.epoch;
         self.auto_fetch_tasks.spawn(async move {
-            let batches = fetch_auto_update_batches(&db).await;
+            let batches = fetch_auto_update_batches(&db, &sync_runtime).await;
             AutoFetchBatch { epoch, batches }
         });
     }
@@ -895,6 +911,7 @@ impl UpdaterActor {
         let epoch = self.epoch;
         let token = self.epoch_token.clone();
 
+        let sync_runtime = Arc::clone(&self.sync_runtime);
         self.in_flight.spawn(async move {
             let _permit = permit;
             let outcome = run_single_job(
@@ -902,6 +919,7 @@ impl UpdaterActor {
                 &registry,
                 &worker_job,
                 on_new_chapters.as_ref(),
+                sync_runtime.get().map(Arc::as_ref),
                 &token,
             )
             .await;
@@ -1063,11 +1081,19 @@ async fn sleep_until_opt(deadline: Option<Instant>) {
     }
 }
 
-async fn fetch_auto_update_batches(db: &DbPool) -> Vec<PreparedCategoryBatch> {
+async fn fetch_auto_update_batches(
+    db: &DbPool,
+    sync_runtime: &OnceLock<Arc<SyncRuntime>>,
+) -> Vec<PreparedCategoryBatch> {
     let conn = db.connection();
     let Ok(user_ids) = list_user_ids(&conn).await else {
         return Vec::new();
     };
+    if let Some(sync) = sync_runtime.get() {
+        for &user_id in &user_ids {
+            sync.ensure_sync(user_id).await;
+        }
+    }
     let auto_wants = load_mangas_wanting_metadata_update(&conn)
         .await
         .unwrap_or_default();
@@ -1154,6 +1180,7 @@ async fn run_single_job(
     registry: &SourceRegistry,
     worker_job: &WorkerJob,
     on_new_chapters: Option<&DownloadAfterUpdateCallback>,
+    sync_runtime: Option<&SyncRuntime>,
     token: &CancellationToken,
 ) -> JobOutcome {
     if token.is_cancelled() {
@@ -1176,18 +1203,20 @@ async fn run_single_job(
                 update_manga,
                 true,
                 on_new_chapters,
+                sync_runtime,
                 Some(token),
             )
             .await
         }
         Err(_) => {
-            update_manga_and_chapters(
+            update_manga_and_chapters_with_sync(
                 &conn,
                 registry,
                 worker_job.job.manga.id,
                 update_manga,
                 true,
                 on_new_chapters,
+                sync_runtime,
             )
             .await
         }
@@ -1296,6 +1325,27 @@ pub async fn update_manga_and_chapters(
     update_chapters: bool,
     on_new_chapters: Option<&DownloadAfterUpdateCallback>,
 ) -> Result<()> {
+    update_manga_and_chapters_with_sync(
+        conn,
+        registry,
+        manga_id,
+        update_manga,
+        update_chapters,
+        on_new_chapters,
+        None,
+    )
+    .await
+}
+
+pub async fn update_manga_and_chapters_with_sync(
+    conn: &Connection,
+    registry: &SourceRegistry,
+    manga_id: i32,
+    update_manga: bool,
+    update_chapters: bool,
+    on_new_chapters: Option<&DownloadAfterUpdateCallback>,
+    sync_runtime: Option<&SyncRuntime>,
+) -> Result<()> {
     let mut rows = conn
         .query("SELECT source FROM manga WHERE id = ?", (manga_id,))
         .await?;
@@ -1313,6 +1363,7 @@ pub async fn update_manga_and_chapters(
         update_manga,
         update_chapters,
         on_new_chapters,
+        sync_runtime,
         None,
     )
     .await
@@ -1330,6 +1381,7 @@ async fn update_manga_and_chapters_with_source(
     update_manga: bool,
     update_chapters: bool,
     on_new_chapters: Option<&DownloadAfterUpdateCallback>,
+    sync_runtime: Option<&SyncRuntime>,
     cancel: Option<&CancellationToken>,
 ) -> Result<()> {
     let source = registry
@@ -1369,6 +1421,18 @@ async fn update_manga_and_chapters_with_source(
             |_, _| true,
         )
         .await?;
+        if let Some(sync) = sync_runtime
+            && (!chapter_result.removed_chapter_urls.is_empty()
+                || !chapter_result.added_chapter_urls.is_empty())
+        {
+            sync.record_chapter_list_change(
+                source_id,
+                &manga_update.manga.url,
+                &chapter_result.removed_chapter_urls,
+                &chapter_result.added_chapter_urls,
+            )
+            .await;
+        }
         if let Some(callback) = on_new_chapters
             && !chapter_result.inserted_chapter_ids.is_empty()
         {

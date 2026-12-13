@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 
 use tokio::sync::watch;
@@ -6,10 +8,13 @@ use tokio::sync::watch;
 use crate::graphql::types::{StartSyncResult, SyncStatus};
 
 type StartSyncHandler = Arc<dyn Fn(i32) -> StartSyncResult + Send + Sync>;
+type AsyncStartSyncHandler =
+    Arc<dyn Fn(i32) -> Pin<Box<dyn Future<Output = StartSyncResult> + Send>> + Send + Sync>;
 
 pub struct SyncStates {
     states: RwLock<HashMap<i32, watch::Sender<Option<SyncStatus>>>>,
     start_handler: StartSyncHandler,
+    async_start_handler: Option<AsyncStartSyncHandler>,
 }
 
 impl Default for SyncStates {
@@ -24,6 +29,16 @@ impl SyncStates {
         Self {
             states: RwLock::new(HashMap::new()),
             start_handler,
+            async_start_handler: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_async_starter(async_start_handler: AsyncStartSyncHandler) -> Self {
+        Self {
+            states: RwLock::new(HashMap::new()),
+            start_handler: Arc::new(|_| StartSyncResult::SyncDisabled),
+            async_start_handler: Some(async_start_handler),
         }
     }
 
@@ -60,5 +75,13 @@ impl SyncStates {
     #[must_use]
     pub fn start_sync(&self, user_id: i32) -> StartSyncResult {
         (self.start_handler)(user_id)
+    }
+
+    pub async fn start_sync_async(&self, user_id: i32) -> StartSyncResult {
+        if let Some(handler) = &self.async_start_handler {
+            handler(user_id).await
+        } else {
+            (self.start_handler)(user_id)
+        }
     }
 }

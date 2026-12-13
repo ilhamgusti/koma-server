@@ -16,9 +16,9 @@ pub const SUWAYOMI_JAR_URL: &str = "https://github.com/Suwayomi/Suwayomi-Server/
 pub const SUWAYOMI_JAR_SHA256: &str =
     "dd05d523cc785b7acf90c9feac0bc84c53d5fb3af5ab2a33653646e2076e5217";
 pub const HOST_JAR_URL: &str =
-    "https://github.com/wasm-sources/extensions/releases/download/host-v0.1.1/extension-host.jar";
+    "https://github.com/wasm-sources/extensions/releases/download/host-v0.1.2/extension-host.jar";
 pub const HOST_JAR_SHA256: &str =
-    "be21a8e6000736ffe94184854089d801658a776f5afdab9e807b80c8417d82f2";
+    "d78ae5f38f11a40b9d4075345f4ad1714f7304ff039b963afb12c8338af5b522";
 
 const JRE_DIR_NAME: &str = "jre-21";
 

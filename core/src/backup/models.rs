@@ -97,6 +97,18 @@ pub struct StringEntry {
     pub value: Option<String>,
 }
 
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct BackupDeletedItem {
+    #[prost(string, tag = "1")]
+    pub kind: String,
+    #[prost(string, tag = "2")]
+    pub key: String,
+    #[prost(int64, tag = "3")]
+    pub seq: i64,
+    #[prost(int64, tag = "4")]
+    pub at: i64,
+}
+
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Backup {
     #[prost(message, repeated, tag = "1")]
@@ -111,9 +123,11 @@ pub struct Backup {
     pub server_settings: Option<Box<BackupServerSettings>>,
     #[prost(message, optional, boxed, tag = "9002")]
     pub user_settings: Option<Box<BackupUserSettings>>,
+    #[prost(message, repeated, tag = "11000")]
+    pub deletions: Vec<BackupDeletedItem>,
 }
 
-const _: () = assert!(std::mem::size_of::<Backup>() <= 128);
+const _: () = assert!(std::mem::size_of::<Backup>() <= 160);
 
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BackupManga {

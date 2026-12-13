@@ -8,6 +8,7 @@ use crate::config::ServerConfig;
 use crate::graphql::auth::UserPermission;
 use crate::graphql::context::{db_connection, gql_user, require_user_id};
 use crate::graphql::directives::RequireAuth;
+use crate::source::SourceRegistry;
 use crate::user::settings;
 
 use super::settings_types::{
@@ -96,7 +97,10 @@ async fn set_settings_impl(
         )));
     }
     let config = ctx.data::<Arc<ServerConfig>>()?;
-    settings::settings_update_all(config, &values);
+    let sources = ctx.data_opt::<Arc<SourceRegistry>>().map(Arc::as_ref);
+    settings::with_host_refresh(config, sources, || {
+        settings::settings_update_all(config, &values);
+    });
     let updated = load_settings(&conn, Some(config.as_ref()), user_id).await;
     Ok(SetSettingsPayload {
         client_mutation_id,
@@ -125,7 +129,8 @@ async fn reset_settings_impl(
         });
     }
     let config = ctx.data::<Arc<ServerConfig>>()?;
-    config.reset().map_err(Error::new)?;
+    let sources = ctx.data_opt::<Arc<SourceRegistry>>().map(Arc::as_ref);
+    settings::with_host_refresh(config, sources, || config.reset()).map_err(Error::new)?;
     let reset = load_settings(&conn, Some(config.as_ref()), user_id).await;
     Ok(ResetSettingsPayload {
         client_mutation_id,

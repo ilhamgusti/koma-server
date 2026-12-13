@@ -23,6 +23,7 @@ pub async fn create_backup(conn: &Connection, user_id: i32, flags: BackupFlags) 
         meta,
         server_settings: None,
         user_settings: None,
+        deletions: Vec::new(),
     })
 }
 

@@ -37,7 +37,7 @@ impl SyncMutationRoot {
         ::std::future::ready(()).await;
         let user_id = require_user_id(ctx)?;
         let service = ctx.data::<Arc<SyncStates>>()?;
-        let result = service.start_sync(user_id);
+        let result = service.start_sync_async(user_id).await;
         Ok(StartSyncPayload {
             client_mutation_id: input.client_mutation_id,
             result,

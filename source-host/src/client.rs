@@ -125,6 +125,12 @@ impl HostClient {
         self.inner.notifications.subscribe()
     }
 
+    pub fn refresh(&self) {
+        if let Some(commands) = self.inner.commands.get() {
+            let _ = commands.send(client_actor::Command::Refresh);
+        }
+    }
+
     pub async fn is_running(&self) -> bool {
         let Some(commands) = self.inner.commands.get() else {
             return false;

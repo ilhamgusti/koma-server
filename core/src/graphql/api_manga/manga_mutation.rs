@@ -224,7 +224,7 @@ async fn apply_manga_patch(
         for &manga_id in ids {
             if in_library {
                 conn.execute(
-                    "INSERT INTO mangauser (manga, user_id, in_library, in_library_at, last_modified_at) VALUES (?1, ?2, 1, ?3, unixepoch()) ON CONFLICT (manga, user_id) DO UPDATE SET in_library = 1, in_library_at = excluded.in_library_at, version = CASE WHEN NOT mangauser.is_syncing AND (mangauser.in_library IS NOT 1 OR mangauser.in_library_at IS NOT excluded.in_library_at) THEN mangauser.version + 1 ELSE mangauser.version END, last_modified_at = CASE WHEN NOT mangauser.is_syncing AND (mangauser.in_library IS NOT 1 OR mangauser.in_library_at IS NOT excluded.in_library_at) THEN unixepoch() ELSE mangauser.last_modified_at END",
+                    "INSERT INTO mangauser (manga, user_id, in_library, in_library_at, version, last_modified_at) VALUES (?1, ?2, 1, ?3, 1, unixepoch()) ON CONFLICT (manga, user_id) DO UPDATE SET in_library = 1, in_library_at = excluded.in_library_at, version = CASE WHEN NOT mangauser.is_syncing AND (mangauser.in_library IS NOT 1 OR mangauser.in_library_at IS NOT excluded.in_library_at) THEN mangauser.version + 1 ELSE mangauser.version END, last_modified_at = CASE WHEN NOT mangauser.is_syncing AND (mangauser.in_library IS NOT 1 OR mangauser.in_library_at IS NOT excluded.in_library_at) THEN unixepoch() ELSE mangauser.last_modified_at END",
                     (manga_id, user_id, now),
                 )
                 .await?;
@@ -408,13 +408,17 @@ impl MangaMutation {
             let user_id = require_user_id(ctx)?;
             let conn = db_connection(ctx).await?;
             let registry = ctx.data::<Arc<SourceRegistry>>()?;
-            let update_error = update_manga_and_chapters(
+            let sync = ctx
+                .data_opt::<Arc<crate::syncyomi::SyncRuntime>>()
+                .map(Arc::as_ref);
+            let update_error = crate::update::update_manga_and_chapters_with_sync(
                 &conn,
                 registry,
                 input.id,
                 input.fetch_manga,
                 input.fetch_chapters,
                 None,
+                sync,
             )
             .await
             .err();

@@ -802,6 +802,39 @@ pub fn settings_validate_values(
         .collect()
 }
 
+pub(crate) fn with_host_refresh<T>(
+    config: &ServerConfig,
+    sources: Option<&crate::source::SourceRegistry>,
+    update: impl FnOnce() -> T,
+) -> T {
+    let Some(host) = sources.and_then(crate::source::SourceRegistry::host_client) else {
+        return update();
+    };
+    let network = || {
+        [
+            "flareSolverrEnabled",
+            "flareSolverrUrl",
+            "flareSolverrTimeout",
+            "flareSolverrSessionName",
+            "flareSolverrSessionTtl",
+            "flareSolverrAsResponseFallback",
+            "socksProxyEnabled",
+            "socksProxyVersion",
+            "socksProxyHost",
+            "socksProxyPort",
+            "socksProxyUsername",
+            "socksProxyPassword",
+        ]
+        .map(|key| config.get_json(key))
+    };
+    let before = network();
+    let result = update();
+    if before != network() {
+        host.refresh();
+    }
+    result
+}
+
 pub fn settings_update_all(config: &ServerConfig, values: &BTreeMap<String, Value>) {
     for (name, value) in values {
         if value.is_null() {

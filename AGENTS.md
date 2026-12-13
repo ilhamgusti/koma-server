@@ -20,7 +20,6 @@ Open work and claims: `MAP.md`. Latest checkpoint: `HANDOFF.md`. Decisions: ADRs
 - **Agent reports:** paste the raw last lines of `cargo clippy --all-targets -- -D warnings` and the `test result` lines verbatim; a summary saying "pass" is not accepted (agents twice reported clippy clean while `map_unwrap_or`/`assigning_clones` failed).
 - **Proof:** a unit is done only when `gate` passes and `app replay` stays 100%. Never edit a recorded case, waive, attest or bind obligations: those are the user's decisions. Run `obligations` with `--lang kotlin` (ADR-015).
 - **Git (ADR-014):** work on branch `main`; one commit per unit after the gates pass, with a `MAP.md` row; draft PR with `gh` at each wave checkpoint; update `HANDOFF.md` then.
-- **Implementing agent (ADR-013):** all implementation goes to `agy -p "<prompt>" --model "Omni Neon (Medium)" --mode accept-edits` (no `--effort`); it never commits. Claude briefs, reviews and gates every result, and turns each of its mistakes into a rule. Release builds add `--config 'profile.release.lto=false' --config 'profile.release.codegen-units=16'`.
 
 ## Verification Gates (Run Before Every Commit)
 From the repo root:
@@ -34,6 +33,7 @@ cargo test --workspace
 - **`turso = { version = "=0.9.0-pre.8", default-features = false }`**: MUST keep `default-features = false` so `turso` does not enable C-backed `mimalloc` (`#[global_allocator]` hijack).
 - **`reqwest = "0.12"`**: stay on `0.12` with `default-features = false` + `rustls-tls` (`ring`, avoiding `reqwest 0.13`'s `aws-lc-rs` `cmake`/`nasm` Windows build requirement, and avoiding `native-tls`/Schannel's lack of ALPN HTTP/2 on Windows which triggers Cloudflare challenges).
 - **Cargo target dir** is `D:\cargo-target` (global `CARGO_TARGET_DIR`), not `<crate>/target`.
+- **Keep scratch space on D:** Before builds, tests, replay, or agent runs, create a unique directory under `D:\koma-temp` and set `TEMP`, `TMP`, and `TMPDIR` to it for the process and its children. Put test server roots, logs, generated fixtures, and temporary binaries there. For Go builds set `GOCACHE=D:\koma-temp\go-build`. Keep Cargo output in `D:\cargo-target`. Clean up only your own scratch directory after its processes exit. Keep any retained diagnostics on D:.
 - **Git Bash path mangling:** `cmd /c` becomes `cmd C:/`; run rust-anything `app record/replay` with `MSYS_NO_PATHCONV=1`.
 - **Never name a binary `cmd`** (or any Windows built-in): Windows resolves the app directory first and the front door spawned itself.
 - **rust-anything language detection:** the repo root detects as Java. `analyze`/`bridge` find Kotlin units only with `server` as root (`bridge server src/main/kotlin/... -o rust/<name>-rs`); only top-level Kotlin functions bridge, `object`/class members do not.

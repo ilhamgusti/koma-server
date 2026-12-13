@@ -171,10 +171,14 @@ struct Actor {
     finished: CancellationToken,
 }
 
+type UserSettingsRestoredListener = Arc<dyn Fn(i32) + Send + Sync>;
+type UserSettingsRestoredSlot = Arc<OnceLock<UserSettingsRestoredListener>>;
+
 pub struct BackupImporter {
     states: Arc<StateStore>,
     scope: TaskScope,
     sources: Option<Arc<SourceRegistry>>,
+    on_user_settings_restored: UserSettingsRestoredSlot,
     actor: OnceLock<Actor>,
 }
 
@@ -213,8 +217,13 @@ impl BackupImporter {
             states: Arc::new(StateStore::new()),
             scope,
             sources: None,
+            on_user_settings_restored: Arc::new(OnceLock::new()),
             actor: OnceLock::new(),
         }
+    }
+
+    pub fn attach_user_settings_listener(&self, listener: Arc<dyn Fn(i32) + Send + Sync>) {
+        let _ = self.on_user_settings_restored.set(listener);
     }
 
     fn actor(&self) -> &Actor {
@@ -224,9 +233,10 @@ impl BackupImporter {
             let on_exit = finished.clone().drop_guard();
             let states = Arc::clone(&self.states);
             let cancel = self.cancellation_token();
+            let listener = Arc::clone(&self.on_user_settings_restored);
             self.scope.spawn(async move {
                 let _on_exit = on_exit;
-                run_actor(states, cancel, rx).await;
+                run_actor(states, cancel, listener, rx).await;
             });
             Actor { sender, finished }
         })
@@ -341,6 +351,7 @@ impl BackupImporter {
                 tracker_manager,
                 config,
                 sources: self.sources.as_deref(),
+                on_user_settings_restored: self.on_user_settings_restored.get().map(Arc::as_ref),
             },
             user_id,
             restore_id,
@@ -382,6 +393,7 @@ impl BackupImporter {
                 tracker_manager,
                 config,
                 sources: self.sources.as_deref(),
+                on_user_settings_restored: self.on_user_settings_restored.get().map(Arc::as_ref),
             },
             user_id,
             restore_id,
@@ -399,6 +411,7 @@ impl BackupImporter {
 async fn run_actor(
     states: Arc<StateStore>,
     cancel: CancellationToken,
+    on_user_settings_restored: UserSettingsRestoredSlot,
     mut rx: mpsc::Receiver<BackupCommand>,
 ) {
     while let Some(cmd) = tokio::select! {
@@ -416,6 +429,7 @@ async fn run_actor(
                         tracker_manager: job.tracker_manager.as_deref(),
                         config: job.config.as_deref(),
                         sources: job.sources.as_deref(),
+                        on_user_settings_restored: on_user_settings_restored.get().map(Arc::as_ref),
                     },
                     job.user_id,
                     &job.restore_id,
@@ -543,6 +557,7 @@ struct RestoreEnv<'a> {
     tracker_manager: Option<&'a Trackers>,
     config: Option<&'a ServerConfig>,
     sources: Option<&'a SourceRegistry>,
+    on_user_settings_restored: Option<&'a (dyn Fn(i32) + Send + Sync)>,
 }
 
 pub async fn clear_syncing_flags(conn: &Connection, user_id: i32) -> Result<()> {
@@ -580,6 +595,7 @@ pub async fn perform_restore(
             tracker_manager,
             config,
             sources: None,
+            on_user_settings_restored: None,
         },
         user_id,
         backup,
@@ -644,7 +660,9 @@ async fn perform_restore_with_progress(
             total_manga: restore_amount,
         })?;
         if let Some(config) = env.config {
-            settings::restore(config, backup.server_settings.as_deref());
+            crate::user::settings::with_host_refresh(config, env.sources, || {
+                settings::restore(config, backup.server_settings.as_deref());
+            });
             sync_restored_stores(&env, config, backup.server_settings.as_deref()).await;
         }
     }
@@ -664,6 +682,9 @@ async fn perform_restore_with_progress(
             .await
         })
         .await?;
+        if let Some(listener) = env.on_user_settings_restored {
+            listener(user_id);
+        }
     }
 
     let category_mapping = if flags.include_categories {

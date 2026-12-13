@@ -232,13 +232,15 @@ impl KoreaderSyncMutationRoot {
                     });
                 }
                 if result.should_update {
+                    let initial_version = i64::from(result.page_read > 0);
                     conn.execute(
-                        "INSERT INTO chapteruser (user_id, chapter, last_page_read, last_read_at, last_modified_at) VALUES (?1, ?2, ?3, ?4, unixepoch()) ON CONFLICT(chapter, user_id) DO UPDATE SET last_page_read = excluded.last_page_read, last_read_at = excluded.last_read_at, version = CASE WHEN NOT chapteruser.is_syncing AND chapteruser.last_page_read IS NOT excluded.last_page_read THEN chapteruser.version + 1 ELSE chapteruser.version END, last_modified_at = CASE WHEN NOT chapteruser.is_syncing AND chapteruser.last_page_read IS NOT excluded.last_page_read THEN unixepoch() ELSE chapteruser.last_modified_at END",
+                        "INSERT INTO chapteruser (user_id, chapter, last_page_read, last_read_at, version, last_modified_at) VALUES (?1, ?2, ?3, ?4, ?5, unixepoch()) ON CONFLICT(chapter, user_id) DO UPDATE SET last_page_read = excluded.last_page_read, last_read_at = excluded.last_read_at, version = CASE WHEN NOT chapteruser.is_syncing AND chapteruser.last_page_read IS NOT excluded.last_page_read THEN chapteruser.version + 1 ELSE chapteruser.version END, last_modified_at = CASE WHEN NOT chapteruser.is_syncing AND chapteruser.last_page_read IS NOT excluded.last_page_read THEN unixepoch() ELSE chapteruser.last_modified_at END",
                         [
                             i64::from(user_id),
                             i64::from(input.chapter_id),
                             i64::from(result.page_read),
                             result.timestamp,
+                            initial_version,
                         ],
                     )
                     .await

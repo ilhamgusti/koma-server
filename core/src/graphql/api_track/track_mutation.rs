@@ -291,6 +291,17 @@ impl TrackMutationRoot {
                 let track_record = fetch_track_record_by_id(&conn, user_id, bound_id)
                     .await?
                     .ok_or_else(|| Error::new("Track record not found"))?;
+                if let Some(sync) = ctx.data_opt::<Arc<crate::syncyomi::SyncRuntime>>()
+                    && let Some((source_id, manga_url)) =
+                        load_manga_source_url(&conn, input.manga_id).await
+                {
+                    sync.cancel_tracker_unlink(
+                        user_id,
+                        source_id,
+                        &manga_url,
+                        track_record.tracker_id,
+                    );
+                }
                 Ok(Some(BindTrackRecordPayload {
                     client_mutation_id: input.client_mutation_id,
                     track_record,
@@ -336,6 +347,7 @@ impl TrackMutationRoot {
         let user_id = require_user_id(ctx)?;
         let manager = ctx.data::<Arc<Trackers>>()?;
         let conn = db_connection(ctx).await?;
+        let unlink_target = load_track_unlink_target(&conn, user_id, input.record_id).await;
         unbind(
             &conn,
             manager,
@@ -344,6 +356,12 @@ impl TrackMutationRoot {
             input.delete_remote_track,
         )
         .await?;
+        if let Some((source_id, manga_url, tracker_id)) = unlink_target
+            && let Some(sync) = ctx.data_opt::<Arc<crate::syncyomi::SyncRuntime>>()
+        {
+            sync.record_tracker_unlinked(user_id, source_id, &manga_url, tracker_id)
+                .await;
+        }
         let track_record = fetch_track_record_by_id(&conn, user_id, input.record_id).await?;
         Ok(UnbindTrackPayload {
             client_mutation_id: input.client_mutation_id,
@@ -392,6 +410,11 @@ impl TrackMutationRoot {
         let user_id = require_user_id(ctx)?;
         let manager = ctx.data::<Arc<Trackers>>()?;
         let conn = db_connection(ctx).await?;
+        let unlink_target = if input.unbind == Some(true) {
+            load_track_unlink_target(&conn, user_id, input.record_id).await
+        } else {
+            None
+        };
         update(
             &conn,
             manager,
@@ -408,10 +431,52 @@ impl TrackMutationRoot {
             },
         )
         .await?;
+        if let Some((source_id, manga_url, tracker_id)) = unlink_target
+            && let Some(sync) = ctx.data_opt::<Arc<crate::syncyomi::SyncRuntime>>()
+        {
+            sync.record_tracker_unlinked(user_id, source_id, &manga_url, tracker_id)
+                .await;
+        }
         let track_record = fetch_track_record_by_id(&conn, user_id, input.record_id).await?;
         Ok(UpdateTrackPayload {
             client_mutation_id: input.client_mutation_id,
             track_record,
         })
     }
+}
+
+async fn load_manga_source_url(
+    conn: &crate::db::Connection,
+    manga_id: i32,
+) -> Option<(i64, String)> {
+    let mut rows = conn
+        .query(
+            "SELECT source, url FROM manga WHERE id = ?1 LIMIT 1",
+            (manga_id,),
+        )
+        .await
+        .ok()?;
+    let row = rows.next().await.ok()??;
+    Some((row.get::<i64>(0).ok()?, row.get::<String>(1).ok()?))
+}
+
+async fn load_track_unlink_target(
+    conn: &crate::db::Connection,
+    user_id: i32,
+    record_id: i32,
+) -> Option<(i64, String, i32)> {
+    let mut rows = conn
+        .query(
+            "SELECT m.source, m.url, tr.sync_id FROM trackrecord tr \
+             INNER JOIN manga m ON m.id = tr.manga_id \
+             WHERE tr.id = ?1 AND tr.user_id = ?2 LIMIT 1",
+            (record_id, user_id),
+        )
+        .await
+        .ok()?;
+    let row = rows.next().await.ok()??;
+    let source_id = row.get::<i64>(0).ok()?;
+    let manga_url = row.get::<String>(1).ok()?;
+    let tracker_id = i32::try_from(row.get::<i64>(2).ok()?).ok()?;
+    Some((source_id, manga_url, tracker_id))
 }

@@ -85,6 +85,7 @@ pub fn merge_sync_data(
         meta: Vec::new(),
         server_settings: None,
         user_settings: None,
+        deletions: Vec::new(),
     }
 }
 

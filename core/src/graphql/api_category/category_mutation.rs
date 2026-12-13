@@ -891,6 +891,23 @@ impl CategoryMutationOps {
                 mangas.push(MangaType::from_row(&row).map_err(Error::from)?);
             }
 
+            let mut uid_rows = conn
+                .query(
+                    "SELECT uid, is_default_category FROM category WHERE id = ? AND user_id = ? LIMIT 1",
+                    (i64::from(input.category_id), i64::from(user_id)),
+                )
+                .await
+                .map_err(|err| Error::new(format!("Failed to query category uid: {err}")))?;
+            let deleted_uid = match uid_rows
+                .next()
+                .await
+                .map_err(|err| Error::new(format!("Failed to read category uid: {err}")))?
+            {
+                Some(row) if row.get::<i64>(1).unwrap_or(0) == 0 => row.get::<i64>(0).unwrap_or(0),
+                _ => 0,
+            };
+            drop(uid_rows);
+
             conn.execute(
                 "DELETE FROM category WHERE id = ? AND user_id = ?",
                 (i64::from(input.category_id), i64::from(user_id)),
@@ -901,6 +918,12 @@ impl CategoryMutationOps {
             normalize_categories(&conn, user_id)
                 .await
                 .map_err(|err| Error::new(format!("Failed to normalize categories: {err}")))?;
+
+            if deleted_uid != 0
+                && let Some(sync) = ctx.data_opt::<std::sync::Arc<crate::syncyomi::SyncRuntime>>()
+            {
+                sync.record_category_deleted(user_id, deleted_uid).await;
+            }
 
             Ok(Some(DeleteCategoryPayload {
                 client_mutation_id: input.client_mutation_id,
