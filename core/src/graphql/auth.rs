@@ -23,6 +23,10 @@ graphql_enum! {
     }
 }
 
+/// Suwayomi WebUI opens its login page only when an error contains this exception name.
+pub const UNAUTHORIZED_MESSAGE: &str =
+    "suwayomi.tachidesk.server.user.UnauthorizedException: Unauthorized";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UserType {
     Admin {
@@ -41,7 +45,7 @@ impl UserType {
     pub fn require_user(&self) -> Result<i32> {
         match self {
             Self::Admin { id, .. } | Self::User { id, .. } => Ok(*id),
-            Self::Visitor => Err(Error::new("Unauthorized")),
+            Self::Visitor => Err(Error::new(UNAUTHORIZED_MESSAGE)),
         }
     }
 
@@ -61,7 +65,7 @@ impl UserType {
                     Err(Error::new("Forbidden"))
                 }
             }
-            Self::Visitor => Err(Error::new("Unauthorized")),
+            Self::Visitor => Err(Error::new(UNAUTHORIZED_MESSAGE)),
         }
     }
 }

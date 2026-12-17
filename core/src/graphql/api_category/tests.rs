@@ -54,7 +54,10 @@ async fn category_and_categories_queries() {
         "{ category(id: 0) { id } }",
     )
     .await;
-    assert_eq!(unauth["errors"][0]["message"], "Unauthorized");
+    assert_eq!(
+        unauth["errors"][0]["message"],
+        crate::graphql::auth::UNAUTHORIZED_MESSAGE
+    );
 
     let missing = exec(&schema, &db, admin_user(), "{ category(id: 999) { id } }").await;
     assert!(
@@ -609,7 +612,10 @@ async fn clear_cached_images_mutation_and_permissions() {
     let query = r#"mutation { clearCachedImages(input: { clientMutationId: "img1", downloadedThumbnails: true, cachedThumbnails: true, cachedPages: false }) { clientMutationId downloadedThumbnails cachedThumbnails cachedPages } }"#;
 
     let visitor = exec(&schema, &db, UserType::Visitor, query).await;
-    assert_eq!(visitor["errors"][0]["message"], "Unauthorized");
+    assert_eq!(
+        visitor["errors"][0]["message"],
+        crate::graphql::auth::UNAUTHORIZED_MESSAGE
+    );
 
     let denied_user = UserType::User {
         id: 2,

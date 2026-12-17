@@ -299,7 +299,10 @@ async fn source_and_sources_queries() {
         r#"{ source(id: "100") { id } }"#,
     )
     .await;
-    assert_eq!(unauth["errors"][0]["message"], "Unauthorized");
+    assert_eq!(
+        unauth["errors"][0]["message"],
+        crate::graphql::auth::UNAUTHORIZED_MESSAGE
+    );
 
     let list = exec(
         &schema,
@@ -678,7 +681,10 @@ async fn extension_store_mutations() {
         r"mutation { fetchExtensions(input: {}) { extensions { pkgName } } }",
     )
     .await;
-    assert_eq!(fetch_ext_unauth["errors"][0]["message"], "Unauthorized");
+    assert_eq!(
+        fetch_ext_unauth["errors"][0]["message"],
+        crate::graphql::auth::UNAUTHORIZED_MESSAGE
+    );
 
     let mut req = Request::new(
         "mutation($file: Upload!) { installExternalExtension(input: { extensionFile: $file }) { extension { pkgName } } }",

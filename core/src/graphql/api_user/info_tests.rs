@@ -279,7 +279,10 @@ async fn check_for_server_updates_requires_auth_and_a_source() {
         request(&db, visitor(), "{ checkForServerUpdates { tag } }"),
     )
     .await;
-    assert_eq!(errors(&response), vec!["Unauthorized".to_owned()]);
+    assert_eq!(
+        errors(&response),
+        vec![crate::graphql::auth::UNAUTHORIZED_MESSAGE.to_owned()]
+    );
     let response = run(
         &schema(),
         request(&db, admin(), "{ checkForServerUpdates { tag } }"),
@@ -331,7 +334,10 @@ async fn about_web_ui_surfaces_failure_and_requires_auth() {
         with_web_ui(request(&db, visitor(), "{ aboutWebUI { tag } }"), &fake),
     )
     .await;
-    assert_eq!(errors(&response), vec!["Unauthorized".to_owned()]);
+    assert_eq!(
+        errors(&response),
+        vec![crate::graphql::auth::UNAUTHORIZED_MESSAGE.to_owned()]
+    );
 }
 
 #[tokio::test]
@@ -406,7 +412,10 @@ async fn get_web_ui_update_status_returns_the_current_status() {
         ),
     )
     .await;
-    assert_eq!(errors(&response), vec!["Unauthorized".to_owned()]);
+    assert_eq!(
+        errors(&response),
+        vec![crate::graphql::auth::UNAUTHORIZED_MESSAGE.to_owned()]
+    );
 }
 
 #[tokio::test]
@@ -600,7 +609,10 @@ async fn web_ui_update_status_change_requires_auth() {
     );
     let mut stream = schema().execute_stream(req);
     let first = serde_json::to_value(stream.next().await.unwrap()).unwrap();
-    assert_eq!(errors(&first), vec!["Unauthorized".to_owned()]);
+    assert_eq!(
+        errors(&first),
+        vec![crate::graphql::auth::UNAUTHORIZED_MESSAGE.to_owned()]
+    );
 }
 
 #[tokio::test]
@@ -712,7 +724,10 @@ async fn clear_cookies_and_cache_needs_manage_cache_and_auth() {
         ),
     )
     .await;
-    assert_eq!(errors(&response), vec!["Unauthorized".to_owned()]);
+    assert_eq!(
+        errors(&response),
+        vec![crate::graphql::auth::UNAUTHORIZED_MESSAGE.to_owned()]
+    );
     let response = run(
         &schema(),
         request(

@@ -337,7 +337,10 @@ mod tests {
             .data(UserType::Visitor)
             .finish();
         let response = visitor.execute("{ secured }").await;
-        assert_eq!(response.errors[0].message, "Unauthorized");
+        assert_eq!(
+            response.errors[0].message,
+            crate::graphql::auth::UNAUTHORIZED_MESSAGE
+        );
 
         let admin = Schema::build(TestQuery, EmptyMutation, EmptySubscription)
             .data(UserType::Admin {
@@ -390,7 +393,7 @@ mod tests {
         let visitor = schema_for(UserType::Visitor);
         assert_eq!(
             visitor.execute("{ securedPermission }").await.errors[0].message,
-            "Unauthorized"
+            crate::graphql::auth::UNAUTHORIZED_MESSAGE
         );
     }
 }

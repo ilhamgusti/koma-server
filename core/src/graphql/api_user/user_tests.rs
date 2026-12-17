@@ -71,7 +71,10 @@ async fn user_query_returns_the_caller_or_the_requested_account() {
     let response = run(&schema(), request(&db, admin(), "{ user(id: 77) { id } }")).await;
     assert_eq!(errors(&response), vec!["User not found: 77".to_owned()]);
     let response = run(&schema(), request(&db, visitor(), "{ user { id } }")).await;
-    assert_eq!(errors(&response), vec!["Unauthorized".to_owned()]);
+    assert_eq!(
+        errors(&response),
+        vec![crate::graphql::auth::UNAUTHORIZED_MESSAGE.to_owned()]
+    );
 }
 
 #[tokio::test]
@@ -523,7 +526,10 @@ async fn user_settings_round_trip_and_reset() {
         request(&db, visitor(), "{ userSettings { updateMangas } }"),
     )
     .await;
-    assert_eq!(errors(&anon), vec!["Unauthorized".to_owned()]);
+    assert_eq!(
+        errors(&anon),
+        vec![crate::graphql::auth::UNAUTHORIZED_MESSAGE.to_owned()]
+    );
 }
 
 #[tokio::test]

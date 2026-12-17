@@ -311,7 +311,10 @@ async fn http_auth_jwt_header_and_cookie() {
         .json()
         .await
         .unwrap();
-    assert_eq!(unauth["errors"][0]["message"], "Unauthorized");
+    assert_eq!(
+        unauth["errors"][0]["message"],
+        crate::graphql::auth::UNAUTHORIZED_MESSAGE
+    );
 
     let with_header: Value = client
         .post(&url)

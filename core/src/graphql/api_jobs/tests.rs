@@ -163,7 +163,10 @@ async fn download_query_and_auth() {
     assert_eq!(res["data"]["downloadStatus"]["queue"], json!([]));
 
     let unauth = exec(&env, UserType::Visitor, "{ downloadStatus { state } }").await;
-    assert_eq!(unauth["errors"][0]["message"], "Unauthorized");
+    assert_eq!(
+        unauth["errors"][0]["message"],
+        crate::graphql::auth::UNAUTHORIZED_MESSAGE
+    );
 }
 
 #[tokio::test]
@@ -411,7 +414,10 @@ async fn update_queries_mutations_and_subscriptions() {
         "{ lastUpdateTimestamp { timestamp } }",
     )
     .await;
-    assert_eq!(unauth["errors"][0]["message"], "Unauthorized");
+    assert_eq!(
+        unauth["errors"][0]["message"],
+        crate::graphql::auth::UNAUTHORIZED_MESSAGE
+    );
 
     let upd_lib = exec(
         &env,

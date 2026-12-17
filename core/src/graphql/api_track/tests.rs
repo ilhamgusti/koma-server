@@ -216,7 +216,10 @@ async fn tracker_and_trackers_queries_work() {
             manager,
         ))
         .await;
-    assert_eq!(unauth.errors[0].message, "Unauthorized");
+    assert_eq!(
+        unauth.errors[0].message,
+        crate::graphql::auth::UNAUTHORIZED_MESSAGE
+    );
 }
 
 #[tokio::test]
